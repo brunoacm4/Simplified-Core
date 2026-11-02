@@ -1,0 +1,430 @@
+AMF+SMF box: one process, one event loop, HTTP/2 still between the parts
+
+New binary open5gs-amfsmfd (meson option box, default false): the AMF and the SMF
+in one process with one thread. Technique T1: the AMF part still calls the SMF part
+over HTTP/2, through its own SBI server on lo. Nothing changes for the separate
+NFs.
+
+src/box/ holds a generic dispatcher and a table of parts, reusable for a second
+box. Who gets each event:
+- private events: by number range (box_start asserts that ranges do not overlap);
+- SBI requests: by URI path;
+- SBI responses and client-wait timers: by the transaction's requester type;
+- NRF responses and NF or subscription timers: the first part (the AMF).
+
+Only the AMF profile goes to the NRF, and the SMF instance is seeded in the local
+cache (ADR 0002). One YAML with global, amf and smf sections, and one SBI server,
+one NRF client and one metrics server, all under amf (ADR 0003).
+
+Tested in the lab: variants acesso-sessao and sem-scp-box. Registration, session,
+UE and network wake-up, core restart, all metrics endpoints, clean shutdown.
+
+Measured against the same code as separate NFs (notes/experiencias/2026-11-03-box-t1,
+factory, 100 devices, 3 interleaved runs): same NGAP and PFCP per procedure, CPU per
+procedure 1.42 -> 1.23 ms (-13%), memory at rest 168.1 -> 161.5 MiB. Latency goes
+both ways. A procedure with nothing overlapping it is faster (wake-up 1.25 -> 1.13
+ms), and one that overlaps another is slower (wake-up 1.82 -> 2.41 ms, median over
+all wake-ups 1.61 -> 2.18 ms). Mass registration + session at 100 UEs: 327 -> 395 ms.
+Inference: the two parts no longer run in parallel. Cycle profile 2468 -> 2008 us
+per cycle (-19%). After a core restart, 14 NGAP and 10 PFCP per device, as before.
+NRF messages at start-up 102-106 -> 85. Binary 11.56 -> 11.40 MB: T1 joins the code
+and does not shrink it.
+
+Commit 625a99ef7 on the fork's panic/v2.8.0 branch.
+
+diff --git a/meson_options.txt b/meson_options.txt
+index 2acd9beab..e3d46d8d0 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -1,2 +1,3 @@
+ option('fuzzing', type: 'boolean', value: false, description: 'Enable fuzzing tests')
+ option('lib_fuzzing_engine', type : 'string', value : '', description : 'Path to the libFuzzer engine library')
++option('box', type : 'boolean', value : false, description : 'PANIC: build the boxes that run several NFs in one process (src/box)')
+diff --git a/src/box/amf-smf.c b/src/box/amf-smf.c
+new file mode 100644
+index 000000000..5e38c7053
+--- /dev/null
++++ b/src/box/amf-smf.c
+@@ -0,0 +1,137 @@
++/*
++ * PANIC: the "Acesso e Sessao" box, the AMF and the SMF in one process.
++ *
++ * One YAML with the sections global, amf and smf (notes/adr/0003): one SBI
++ * server, one NRF client and one metrics server, all under amf. Only the AMF
++ * registers in the NRF; the SMF is a local instance (notes/adr/0002).
++ */
++
++#include "ogs-sctp.h"
++#include "ogs-app.h"
++#include "ogs-dbi.h"
++#include "ogs-metrics.h"
++
++#include "box.h"
++#include "../amf/part.h"
++#include "../smf/part.h"
++
++static const box_part_t parts[] = {
++    { OpenAPI_nf_type_AMF, NULL,
++      amf_part_event_base, amf_part_event_top,
++      amf_part_fsm_init, amf_part_fsm_fini, amf_part_dispatch },
++    { OpenAPI_nf_type_SMF, "/nsmf-",
++      smf_part_event_base, smf_part_event_top,
++      smf_part_fsm_init, smf_part_fsm_fini, smf_part_dispatch },
++};
++
++static int initialized = 0;
++
++int app_initialize(const char *const argv[])
++{
++    int rv;
++
++    ogs_log_install_domain(&__box_log_domain, "box", ogs_core()->log.level);
++
++    ogs_sctp_init(ogs_app()->usrsctp.udp_port);
++
++    rv = ogs_app_parse_local_conf("amf");
++    if (rv != OGS_OK) return rv;
++
++    ogs_metrics_context_init();
++    amf_part_metrics_init();
++    smf_part_metrics_init();
++
++    ogs_sbi_context_init(OpenAPI_nf_type_AMF);
++
++    amf_part_context_init();
++    rv = smf_part_context_init();
++    if (rv != OGS_OK) return rv;
++
++    rv = ogs_log_config_domain(
++            ogs_app()->logger.domain, ogs_app()->logger.level);
++    if (rv != OGS_OK) return rv;
++
++    rv = ogs_sbi_context_parse_config("amf", "nrf", "scp");
++    if (rv != OGS_OK) return rv;
++
++    rv = ogs_metrics_context_parse_config("amf");
++    if (rv != OGS_OK) return rv;
++
++    /* Before its config: smf.info goes to this instance, not to self */
++    smf_part_instance_add();
++
++    rv = amf_part_config();
++    if (rv != OGS_OK) return rv;
++
++    rv = smf_part_config();
++    if (rv != OGS_OK) return rv;
++
++    if (amf_part_uses_db() || smf_part_uses_db()) {
++        if (!ogs_app()->db_uri) {
++            ogs_error("persistence.enabled needs db_uri");
++            return OGS_ERROR;
++        }
++        rv = ogs_dbi_init(ogs_app()->db_uri);
++        if (rv != OGS_OK) return rv;
++    }
++
++    ogs_metrics_context_open(ogs_metrics_self());
++
++    rv = amf_part_restore();
++    if (rv != OGS_OK) return rv;
++
++    rv = smf_part_restore();
++    if (rv != OGS_OK) return rv;
++
++    smf_part_register_eps();
++
++    rv = smf_part_open();
++    if (rv != OGS_OK) return rv;
++
++    rv = amf_part_open();
++    if (rv != OGS_OK) return rv;
++
++    /* The SMF part reaches the AMF part through self, which has no client */
++    ogs_sbi_client_associate(ogs_sbi_self()->nf_instance);
++
++    smf_part_subscribe();
++
++    rv = box_start(parts, OGS_ARRAY_SIZE(parts));
++    if (rv != OGS_OK) return rv;
++
++    initialized = 1;
++
++    ogs_info("AMF+SMF box initialize...done");
++
++    return OGS_OK;
++}
++
++void app_terminate(void)
++{
++    if (!initialized) return;
++
++    amf_part_stop();
++    smf_part_stop();
++
++    box_stop();
++
++    smf_part_close();
++    amf_part_close();
++
++    ogs_metrics_context_close(ogs_metrics_self());
++
++    if (amf_part_uses_db() || smf_part_uses_db())
++        ogs_dbi_final();
++
++    amf_part_final();
++    smf_part_final();
++    ogs_sbi_context_final();
++
++    smf_part_metrics_final();
++    amf_part_metrics_final();
++    ogs_metrics_context_final();
++
++    ogs_sctp_final();
++
++    ogs_info("AMF+SMF box terminate...done");
++}
+diff --git a/src/box/box.c b/src/box/box.c
+new file mode 100644
+index 000000000..a3703820d
+--- /dev/null
++++ b/src/box/box.c
+@@ -0,0 +1,159 @@
++/*
++ * PANIC: the event loop of a box (see box.h).
++ *
++ * Whose event is it?
++ *   - private events: by number, each part has its own range;
++ *   - SBI requests: by the path of the URI;
++ *   - SBI responses and client-wait timers: by the requester of the transaction;
++ *   - NRF management (responses and timers): the first part.
++ */
++
++#include "ogs-app.h"
++#include "box.h"
++
++int __box_log_domain;
++
++static const box_part_t *parts;
++static int num_of_parts;
++
++static ogs_thread_t *thread;
++static ogs_timer_t *t_termination_holding;
++
++static const box_part_t *part_of_xact(void *data)
++{
++    ogs_pool_id_t xact_id = OGS_POINTER_TO_UINT(data);
++    ogs_sbi_xact_t *xact = NULL;
++    int i;
++
++    if (xact_id >= OGS_MIN_POOL_ID && xact_id <= OGS_MAX_POOL_ID)
++        xact = ogs_sbi_xact_find_by_id(xact_id);
++
++    if (xact) {
++        for (i = 0; i < num_of_parts; i++) {
++            if (parts[i].nf_type == xact->requester_nf_type)
++                return &parts[i];
++        }
++    }
++
++    /* The transaction is gone: any state machine reports it the same way */
++    return &parts[0];
++}
++
++static const box_part_t *part_of_event(ogs_event_t *e)
++{
++    int i;
++
++    switch (e->id) {
++    case OGS_EVENT_SBI_SERVER:
++        for (i = 0; i < num_of_parts; i++) {
++            if (parts[i].uri_prefix && e->sbi.request->h.uri &&
++                strncmp(e->sbi.request->h.uri, parts[i].uri_prefix,
++                    strlen(parts[i].uri_prefix)) == 0)
++                return &parts[i];
++        }
++        return &parts[0];
++
++    case OGS_EVENT_SBI_CLIENT:
++        /* On NF management responses, data is not a transaction */
++        if (e->sbi.response->h.uri &&
++            strstr(e->sbi.response->h.uri, "/nnrf-nfm/"))
++            return &parts[0];
++        return part_of_xact(e->sbi.data);
++
++    case OGS_EVENT_SBI_TIMER:
++        if (e->timer_id == OGS_TIMER_SBI_CLIENT_WAIT)
++            return part_of_xact(e->sbi.data);
++        return &parts[0];
++
++    default:
++        for (i = 0; i < num_of_parts; i++) {
++            if (e->id > parts[i].event_base() && e->id < parts[i].event_top())
++                return &parts[i];
++        }
++    }
++
++    ogs_fatal("No part for event [%d]", e->id);
++    ogs_assert_if_reached();
++    return NULL;
++}
++
++static void box_main(void *data)
++{
++    int i, rv;
++
++    for (i = 0; i < num_of_parts; i++)
++        parts[i].fsm_init();
++
++    for ( ;; ) {
++        ogs_pollset_poll(ogs_app()->pollset,
++                ogs_timer_mgr_next(ogs_app()->timer_mgr));
++
++        /* As in amf_main(): expire the timers before using the event queue */
++        ogs_timer_mgr_expire(ogs_app()->timer_mgr);
++
++        for ( ;; ) {
++            ogs_event_t *e = NULL;
++
++            rv = ogs_queue_trypop(ogs_app()->queue, (void**)&e);
++            ogs_assert(rv != OGS_ERROR);
++
++            if (rv == OGS_DONE)
++                goto done;
++
++            if (rv == OGS_RETRY)
++                break;
++
++            ogs_assert(e);
++            part_of_event(e)->dispatch(e);
++            ogs_event_free(e);
++        }
++    }
++done:
++
++    for (i = num_of_parts - 1; i >= 0; i--)
++        parts[i].fsm_fini();
++}
++
++int box_start(const box_part_t *table, int num)
++{
++    int i;
++
++    ogs_assert(table);
++    ogs_assert(num > 0);
++
++    parts = table;
++    num_of_parts = num;
++
++    /* The ranges are the only thing that tells private events apart */
++    for (i = 1; i < num_of_parts; i++)
++        ogs_assert(parts[i - 1].event_top() <= parts[i].event_base());
++
++    thread = ogs_thread_create(box_main, NULL);
++    if (!thread) return OGS_ERROR;
++
++    return OGS_OK;
++}
++
++void box_stop(void)
++{
++    ogs_sbi_nf_instance_t *nf_instance = NULL;
++
++    /* Sending NF Instance De-registration to NRF */
++    ogs_list_for_each(&ogs_sbi_self()->nf_instance_list, nf_instance)
++        ogs_sbi_nf_fsm_fini(nf_instance);
++
++    /* Gracefully shutdown the server by sending GOAWAY to each session. */
++    ogs_sbi_server_graceful_shutdown_all();
++
++    /* Starting holding timer */
++    t_termination_holding = ogs_timer_add(ogs_app()->timer_mgr, NULL, NULL);
++    ogs_assert(t_termination_holding);
++    ogs_timer_start(t_termination_holding, ogs_time_from_msec(300));
++
++    /* Sending termination event to the queue */
++    ogs_queue_term(ogs_app()->queue);
++    ogs_pollset_notify(ogs_app()->pollset);
++
++    ogs_thread_destroy(thread);
++    ogs_timer_delete(t_termination_holding);
++}
+diff --git a/src/box/box.h b/src/box/box.h
+new file mode 100644
+index 000000000..13e3f733a
+--- /dev/null
++++ b/src/box/box.h
+@@ -0,0 +1,39 @@
++/*
++ * PANIC: a box runs several NFs (its "parts") in one process, with one event
++ * loop. Each part keeps its own state machine; the box decides whose each event
++ * is. The first part of the table also owns what the parts share, which is the
++ * NRF management of the process.
++ */
++
++#ifndef BOX_H
++#define BOX_H
++
++#include "ogs-sbi.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++extern int __box_log_domain;
++
++#undef OGS_LOG_DOMAIN
++#define OGS_LOG_DOMAIN __box_log_domain
++
++typedef struct box_part_s {
++    OpenAPI_nf_type_e nf_type;  /* requester type of its SBI transactions */
++    const char *uri_prefix;     /* SBI requests with this path prefix are its */
++    int (*event_base)(void);    /* its private events: base < id < top */
++    int (*event_top)(void);
++    void (*fsm_init)(void);
++    void (*fsm_fini)(void);
++    void (*dispatch)(void *e);
++} box_part_t;
++
++int box_start(const box_part_t *parts, int num_of_parts);
++void box_stop(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* BOX_H */
+diff --git a/src/box/meson.build b/src/box/meson.build
+new file mode 100644
+index 000000000..d5bacc9dc
+--- /dev/null
++++ b/src/box/meson.build
+@@ -0,0 +1,17 @@
++# PANIC: boxes that run several NFs in one process. Built with -Dbox=true.
++
++amfsmf_sources = files('''
++    box.h
++    box.c
++
++    amf-smf.c
++    ../main.c
++'''.split())
++
++executable('open5gs-amfsmfd',
++    sources : amfsmf_sources,
++    c_args : '-DDEFAULT_CONFIG_FILENAME="@0@/amfsmf.yaml"'.format(open5gs_sysconfdir),
++    include_directories : srcinc,
++    dependencies : [libamf_dep, libsmf_dep],
++    install_rpath : libdir,
++    install : true)
+diff --git a/src/meson.build b/src/meson.build
+index 8dd3eaa2e..9e1e5b579 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -52,3 +52,7 @@ subdir('ausf')
+ subdir('upf')
+ subdir('smf')
+ subdir('amf')
++
++if get_option('box')
++    subdir('box')
++endif
