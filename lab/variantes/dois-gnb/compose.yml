@@ -1,0 +1,23 @@
+# Variante dois-gnb (fase 2, mobilidade): um segundo gNB na mesma TA (TAC 1, NCI 0x20, IPs .51) e os UEs
+# a verem os dois. O UERANSIM não tem modelo de sinal: o UE só muda de célula quando a servidora deixa
+# de responder (> 2 s sem heartbeat), por isso a "deslocação" faz-se cortando o UDP 4997 de um gNB com
+# tc netem no contentor dos UEs. O UERANSIM não faz handover (ver notes/core/fase2-mobilidade.md).
+#
+# Exige a variante idle (o gnb2.yaml é a cópia do gnb.yaml dela, com inactivityTimer e amfReconnect).
+# Uso (a partir de lab/):
+#   docker compose -f docker-compose.yml -f variantes/idle/compose.yml -f variantes/dois-gnb/compose.yml up -d
+
+services:
+  gnb2:
+    image: core-simplified/ueransim:v3.3.0
+    restart: unless-stopped
+    command: nr-gnb -c /etc/ueransim/gnb.yaml
+    volumes: [ ./variantes/dois-gnb/config/ueransim/gnb2.yaml:/etc/ueransim/gnb.yaml:ro ]
+    depends_on: [ amf ]
+    networks:
+      ran: { ipv4_address: 10.100.5.51 }
+      n2: { ipv4_address: 10.100.2.51 }
+      n3: { ipv4_address: 10.100.3.51 }
+  ue:
+    volumes: [ ./variantes/dois-gnb/config/ueransim/ue.yaml:/etc/ueransim/ue.yaml:ro ]
+    depends_on: [ gnb, gnb2 ]

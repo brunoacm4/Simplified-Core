@@ -1,0 +1,41 @@
+# Variante packetrusher (fase 2, handover): o PacketRusher v2.0.0 em vez do gNB e do UE do UERANSIM, que não
+# faz handover. N_GNBS gNBs na mesma TA (IPs .70, .71, ... no N2 e no N3), N_UES UEs, plano de utilizador em
+# espaço de utilizador (sem módulo de kernel) e um socket de controlo para acionar procedimentos:
+#   docker compose exec pr /packetrusher/packetrusher control --socket /tmp/pr.sock --ue 1 --action xn-handover --target 000102
+# Tráfego do UE: ping -I <IP do UE> (sem VRF: o ip vrf exec não funciona no contentor).
+# Imagem: docker build -f docker/Dockerfile --build-arg VERSION=v2.0.0 -t core-simplified/packetrusher:v2.0.0 .
+# (no clone ../PacketRusher, tag v2.0.0).
+#
+# Uso (a partir de lab/), sem os serviços gnb e ue:
+#   COMPOSE_FILE=docker-compose.yml:variantes/idle/compose.yml:variantes/packetrusher/compose.yml \
+#     docker compose up -d <funções do core> pr
+
+services:
+  pr:
+    image: core-simplified/packetrusher:v2.0.0
+    depends_on: [ amf ]
+    cap_add: [ NET_ADMIN ]
+    devices: [ /dev/net/tun:/dev/net/tun ]
+    volumes: [ ./variantes/packetrusher/config/packetrusher.yml:/packetrusher/config/config.yml:ro ]
+    working_dir: /packetrusher
+    entrypoint: [ "sh", "-c" ]
+    command:
+      - |
+        set -e
+        N2=$$(ip -4 -o addr show | awk '$$4 ~ /^10\.100\.2\./ { print $$2 }')
+        N3=$$(ip -4 -o addr show | awk '$$4 ~ /^10\.100\.3\./ { print $$2 }')
+        i=1
+        while [ $$i -lt $${N_GNBS:-2} ]; do
+          ip addr add 10.100.2.$$((70 + i))/24 dev $$N2
+          ip addr add 10.100.3.$$((70 + i))/24 dev $$N3
+          i=$$((i + 1))
+        done
+        exec /packetrusher/packetrusher --config config/config.yml --tunnel-backend userspace \
+          multi-ue -n $${N_UES:-1} --dedicatedGnb --tunnel --tunnel-vrf=false --number-of-gnbs $${N_GNBS:-2} \
+          --control-socket /tmp/pr.sock --pcap /tmp/dump.pcap
+    environment:
+      N_UES: ${N_UES:-1}
+      N_GNBS: ${N_GNBS:-2}
+    networks:
+      n2: { ipv4_address: 10.100.2.70 }
+      n3: { ipv4_address: 10.100.3.70 }

@@ -1,0 +1,63 @@
+# "Acesso e Sessao" box: the AMF and the SMF in one process, no SCP, technique T1 (the AMF part still
+# talks HTTP/2 to the SMF part, over lo). Needs the image built with -Dbox=true (patches 0014-0015).
+#
+# Everything else is the no-SCP variant, on the same image, so that the profiler sees one build. The service
+# keeps the name amf and takes the SMF's N4 address. BRACO picks the config: ref (the no-SCP values), or
+# persist (the options of the fase1 variant's persist arm: T3512 = 60 s, patches 0007-0009 and the persistent
+# context).
+#
+# Use (from lab/), on top of the baseline compose:
+#   docker compose -f docker-compose.yml -f variantes/acesso-sessao/compose.yml up -d
+# Paths are relative to lab/ (the folder of the first -f file).
+
+x-box: &box
+  image: core-simplified/open5gs:box
+
+services:
+  scp:
+    profiles: [ desativado ]
+  smf:
+    profiles: [ desativado ]
+
+  nrf:
+    <<: *box
+  upf:
+    <<: *box
+
+  amf:
+    <<: *box
+    build:
+      args:
+        MESON_ARGS: "--buildtype=debugoptimized -Dc_args=-fno-omit-frame-pointer -Dbox=true"
+    command: open5gs-amfsmfd -c /etc/open5gs/amfsmf.yaml
+    depends_on: !override [ nrf, upf ]
+    volumes: !override [ "./variantes/acesso-sessao/config/open5gs/amfsmf-${BRACO:-ref}.yaml:/etc/open5gs/amfsmf.yaml:ro" ]
+    networks:
+      sbi: { ipv4_address: 10.100.1.5 }
+      n2: { ipv4_address: 10.100.2.5 }
+      n4: { ipv4_address: 10.100.4.4 }
+
+  ausf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/ausf.yaml:/etc/open5gs/ausf.yaml:ro ]
+  udm:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/udm.yaml:/etc/open5gs/udm.yaml:ro ]
+  udr:
+    <<: *box
+    depends_on: !override [ nrf, mongodb ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/udr.yaml:/etc/open5gs/udr.yaml:ro ]
+  pcf:
+    <<: *box
+    depends_on: !override [ nrf, mongodb ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/pcf.yaml:/etc/open5gs/pcf.yaml:ro ]
+  nssf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/nssf.yaml:/etc/open5gs/nssf.yaml:ro ]
+  bsf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/bsf.yaml:/etc/open5gs/bsf.yaml:ro ]

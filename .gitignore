@@ -4,6 +4,7 @@
 # lab/config/open5gs/ e lab/images/open5gs/.
 /open5gs/
 /UERANSIM/
+/PacketRusher/
 
 # --- Texto ainda por rever ---
 /notes/

@@ -42,7 +42,7 @@ N=${N:-100}
 CORRIDAS=${CORRIDAS:-frota dl}
 AMF_VARIANTE=${AMF_VARIANTE:-t3512-60s}
 export COMPOSE_FILE=docker-compose.yml:variantes/$AMF_VARIANTE/compose.yml:variantes/idle/compose.yml
-CORE="nrf scp amf smf upf ausf udm udr pcf nssf bsf"
+CORE=$(docker compose config --services | grep -xE 'nrf|scp|amf|smf|upf|ausf|udm|udr|pcf|nssf|bsf' | tr '\n' ' ')
 mkdir -p "$OUT"
 
 agora() { date +%s.%N; }
@@ -78,7 +78,9 @@ uplink_todos() {  # <n_ues>
 # Pools a ler em cada função (lugares usados = size - avail)
 pools() {
     case $1 in
-        amf) echo "amf_ue_pool ran_ue_pool amf_sess_pool" ;;
+        amf) echo "amf_ue_pool ran_ue_pool amf_sess_pool"
+             # In the box, the amf service also holds the SMF's pools
+             echo "$CORE" | grep -qw smf || echo "smf_ue_pool smf_sess_pool smf_bearer_pool ogs_pfcp_pdr_pool ogs_pfcp_far_pool" ;;
         smf) echo "smf_ue_pool smf_sess_pool smf_bearer_pool ogs_pfcp_pdr_pool ogs_pfcp_far_pool" ;;
         upf) echo "upf_sess_pool ogs_pfcp_pdr_pool ogs_pfcp_far_pool" ;;
         udm) echo "udm_ue_pool udm_sess_pool" ;;
@@ -109,9 +111,14 @@ amostra() {  # <ficheiro> <rótulo>
             for p in $(pools "$s"); do
                 set -- "$@" -ex "printf \"pool_${p} %d\\n\", '$p'.size - '$p'.avail"
             done
+            # The box variant runs the box's image, and its amf service the box binary
+            img=o2; bin=open5gs-${s}d
+            if ! echo "$CORE" | grep -qw smf; then
+                img=box; [ "$s" = amf ] && bin=open5gs-amfsmfd
+            fi
             docker run --rm --pid="container:lab-$s-1" --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
-                --entrypoint gdb core-simplified/perf:o2 -batch -iex 'set sysroot /' -p 1 \
-                "/opt/open5gs/bin/open5gs-${s}d" "$@" 2>/dev/null | grep -E '^[a-z_]+ -?[0-9]+$'
+                --entrypoint gdb "core-simplified/perf:$img" -batch -iex 'set sysroot /' -p 1 \
+                "/opt/open5gs/bin/$bin" "$@" 2>/dev/null | grep -E '^[a-z_]+ -?[0-9]+$'
         } | sed "s/^/$2 $t $s /" >> "$1"
     done
 }
@@ -311,7 +318,7 @@ if echo "$CORRIDAS" | grep -qw manutencao; then
 fi
 
 # --- reinicio: dispositivos que reiniciam (voltam com o SUCI) não deixam contextos para trás ---
-if echo "$CORRIDAS" | grep -qw reinicio; then
+if echo "$CORRIDAS" | grep -qE '(^| )reinicio( |$)'; then
     NOME=reinicio-n$N$SUF
     arrancar "$NOME" "$N"
     amostra "$OUT/$NOME.memoria.tsv" S1

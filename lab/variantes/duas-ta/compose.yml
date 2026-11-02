@@ -1,0 +1,12 @@
+# Variante duas-ta (fase 2, caso secundário): como a dois-gnb, mas o gNB 2 está no TAC 2 e o AMF tem duas
+# áreas de registo (um bloco tai: por TAC). Um UE que passa de um gNB para o outro em idle entra numa TA
+# fora da sua lista e faz um registo por mobilidade.
+#
+# Exige as variantes idle e dois-gnb. Uso (a partir de lab/):
+#   COMPOSE_FILE=docker-compose.yml:variantes/idle/compose.yml:variantes/dois-gnb/compose.yml:variantes/duas-ta/compose.yml
+
+services:
+  amf:
+    volumes: [ ./variantes/duas-ta/config/open5gs/amf.yaml:/etc/open5gs/amf.yaml:ro ]
+  gnb2:
+    volumes: [ ./variantes/duas-ta/config/ueransim/gnb2.yaml:/etc/ueransim/gnb.yaml:ro ]

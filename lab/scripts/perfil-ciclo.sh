@@ -34,7 +34,7 @@ F=docker-compose.yml
 F=$F:variantes/idle/compose.yml
 [ "$IMAGEM" = o0 ] && F=$F:variantes/o0/compose.yml
 export COMPOSE_FILE=$F
-NFS="amf smf upf"; [ "$VARIANTE" = baseline ] && NFS="$NFS scp"
+NFS=$(docker compose config --services | grep -xE 'amf|smf|upf|scp' | tr '\n' ' ')
 
 cpu() {
     for s in $NFS; do

@@ -107,6 +107,9 @@ def marcas(pasta, base):
     print(f'--- linhas de log ---')
     for s, texto in MARCAS:
         log = f'{pasta}/{base}-logs/{s}.log'
+        # In the box, the SMF's lines are in the amf service's log
+        if s == 'smf' and not os.path.exists(log):
+            log = f'{pasta}/{base}-logs/amf.log'
         linhas = [l for l in open(log, errors='replace')] if os.path.exists(log) else []
         n = sum(1 for l in linhas if texto in l)
         extra = ''

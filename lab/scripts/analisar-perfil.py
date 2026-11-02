@@ -33,7 +33,8 @@ CATEGORIAS = ['SBI: JSON', 'SBI: HTTP/2 e mensagens', 'NGAP/NAS (SCTP + ASN.1)',
 
 SEM_DONO = re.compile(r'\[kernel|\[unknown\]|\[vdso\]')     # sem informação: salta-se sempre
 GENERICO_DSO = re.compile(r'libc\.so|libc-|ld-linux|libtalloc|libogscore|libpthread|libyaml|libm\.so|libgcc')
-GENERICO_SYM = re.compile(r'^(main|amf_main|smf_main|upf_main|scp_main|thread_worker|ogs_fsm_dispatch|'
+GENERICO_SYM = re.compile(r'^(main|amf_main|smf_main|upf_main|scp_main|box_main|part_of_|amf_part_dispatch|'
+                          r'smf_part_dispatch|thread_worker|ogs_fsm_dispatch|'
                           r'ogs_fsm_tran|ogs_app_|ogs_signal|start_thread|clone|__libc_start)')
 NRF = re.compile(r'ogs_nnrf_nfm_|ogs_sbi_nf_state_|ogs_nnrf_handle_nf_|nf_instance_|ogs_sbi_nf_fsm|'
                  r'nnrf_nfm|ogs_nnrf_build_')

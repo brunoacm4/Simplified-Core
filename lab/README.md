@@ -109,6 +109,11 @@ compose adicional (`docker compose -f docker-compose.yml -f variantes/<nome>/com
 | `t3512-dinamico` | Cada dispositivo começa com T3512 de 9 min; a cada registo periódico o AMF duplica-lhe o valor, até 1 hora (`amf.time.t3512.dynamic`/`max`) | Sim (patch do T3512 dinâmico no Open5GS) |
 | `fase1` | T3512 de 1 min (como a `t3512-60s`) e as opções dos patches 0007–0009 em braços cumulativos escolhidos com `BRACO=` (`ref`, `0007`, `0008`, `0009`, e `persist` = 0009 + contexto persistente) | Sim (patches 0007–0013 no Open5GS) |
 | `persistente` | A baseline com o contexto persistente ligado no AMF e no SMF (`db_uri`) | Sim (patches 0010–0013 no Open5GS) |
+| `dois-gnb` | Fase 2: segundo gNB do UERANSIM na mesma TA (NCI 0x20, IPs .51) e os UEs a verem os dois; a mudança de célula faz-se cortando um gNB com `tc netem` no contentor dos UEs. Exige a `idle` | Não (só configuração) |
+| `duas-ta` | Fase 2, caso secundário: como a `dois-gnb`, mas o gNB 2 no TAC 2 e o AMF com duas áreas de registo. Exige a `idle` e a `dois-gnb` | Não (só configuração) |
+| `packetrusher` | Fase 2: o PacketRusher v2.0.0 (clone `../PacketRusher`, tag v2.0.0) em vez do gNB e do UE do UERANSIM, com N gNBs (IPs .70, .71, …) e um socket de controlo para handovers Xn e N2 | Não (outra ferramenta) |
+| `acesso-sessao` | Phase 3: the AMF and the SMF in one process (`open5gs-amfsmfd`, image `core-simplified/open5gs:box`), no SCP, technique T1. The service keeps the name `amf`; `BRACO=ref` (no-SCP values) or `persist` (the options of the `fase1` variant's persist arm) | Yes (patches 0014-0015 in Open5GS, `-Dbox=true`) |
+| `sem-scp-box` | Regression arm for the box: `sem-scp` with the separate NFs built from the box's code. Must behave like `sem-scp` on the current image | Yes (patch 0014) |
 | `vitimas` | Não é uma variante do core: contentor extra de UEs (IMSIs a partir de …021) que o cenário "fábrica" desliga de repente para medir o tempo de deteção. Ligado com `VITIMAS=` | Não |
 
 ## Medições
@@ -154,6 +159,12 @@ docker build --build-arg BASE=core-simplified/open5gs:v2.8.0-o2 -t core-simplifi
 [N=100] [CORRIDAS="frota dl"] [AMF_VARIANTE=fase1 BRACO=0009] ./scripts/medir-fase1.sh <pasta> [sufixo]
 ./scripts/analisar-fase1.py <pasta>/<nome>.meta              # tabelas por amostra, CPU, latência, logs
 ./scripts/analisar-grupo1.py <pasta>/<nome>.pcapng           # mensagens por acontecimento
+
+# fase 2 (mobilidade): dois gNBs do UERANSIM na mesma TA (paging, mudança de célula em idle e ligado)
+./scripts/testar-dois-gnb.sh <pasta>
+# handover Xn e N2 com o PacketRusher (imagem: no clone ../PacketRusher, tag v2.0.0,
+#   docker build -f docker/Dockerfile --build-arg VERSION=v2.0.0 -t core-simplified/packetrusher:v2.0.0 .)
+[N=10] ./scripts/medir-handover.sh <pasta>                   # mensagens, latência no core, pings perdidos
 ```
 
 **Build -O2 (desde 2026-10-15).** Até essa data a imagem do Open5GS foi compilada com o buildtype por
