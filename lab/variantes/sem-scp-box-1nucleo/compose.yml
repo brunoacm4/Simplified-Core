@@ -1,0 +1,49 @@
+# sem-scp-box with the AMF and the SMF pinned to one logical CPU. They stay separate processes, but can no longer run
+# at the same time. It tests the inference that the box loses latency on overlap because its parts share one thread
+# (notes/experiencias/2026-11-03-box-t1). Everything else is sem-scp-box.
+
+x-box: &box
+  image: core-simplified/open5gs:box
+
+services:
+  scp:
+    profiles: [ desativado ]
+
+  nrf:
+    <<: *box
+  upf:
+    <<: *box
+  amf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/amf.yaml:/etc/open5gs/amf.yaml:ro ]
+    cpuset: "3"
+  smf:
+    <<: *box
+    depends_on: !override [ nrf, upf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/smf.yaml:/etc/open5gs/smf.yaml:ro ]
+    cpuset: "3"
+  ausf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/ausf.yaml:/etc/open5gs/ausf.yaml:ro ]
+  udm:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/udm.yaml:/etc/open5gs/udm.yaml:ro ]
+  udr:
+    <<: *box
+    depends_on: !override [ nrf, mongodb ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/udr.yaml:/etc/open5gs/udr.yaml:ro ]
+  pcf:
+    <<: *box
+    depends_on: !override [ nrf, mongodb ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/pcf.yaml:/etc/open5gs/pcf.yaml:ro ]
+  nssf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/nssf.yaml:/etc/open5gs/nssf.yaml:ro ]
+  bsf:
+    <<: *box
+    depends_on: !override [ nrf ]
+    volumes: [ ./variantes/sem-scp/config/open5gs/bsf.yaml:/etc/open5gs/bsf.yaml:ro ]

@@ -1,10 +1,13 @@
-# "Acesso e Sessao" box: the AMF and the SMF in one process, no SCP, technique T1 (the AMF part still
-# talks HTTP/2 to the SMF part, over lo). Needs the image built with -Dbox=true (patches 0014-0015).
+# "Acesso e Sessao" box: the AMF and the SMF in one process, no SCP. Needs the image built with -Dbox=true
+# (patches 0014-0016).
 #
 # Everything else is the no-SCP variant, on the same image, so that the profiler sees one build. The service
-# keeps the name amf and takes the SMF's N4 address. BRACO picks the config: ref (the no-SCP values), or
-# persist (the options of the fase1 variant's persist arm: T3512 = 60 s, patches 0007-0009 and the persistent
-# context).
+# keeps the name amf and takes the SMF's N4 address. BRACO picks the config:
+#   ref         the no-SCP values, technique T1 (the AMF part talks HTTP/2 to the SMF part, over lo)
+#   t2          the same, technique T2 (no HTTP/2 between the parts, notes/adr/0004)
+#   persist     the options of the fase1 variant's persist arm (T3512 = 60 s, patches 0007-0009 and the
+#               persistent context), technique T1
+#   persist-t2  the same, technique T2
 #
 # Use (from lab/), on top of the baseline compose:
 #   docker compose -f docker-compose.yml -f variantes/acesso-sessao/compose.yml up -d

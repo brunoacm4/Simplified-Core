@@ -42,8 +42,12 @@ for IF in $(ls /sys/class/net | grep '^uesimtun'); do
     esac
     [ -n "$P" ] || continue
     (
-        # desfasamento inicial: 0..P segundos
-        espera $(( $(od -An -N2 -tu2 < /dev/urandom | tr -d ' ') % P )) || exit 0
+        # Initial offset: 0..P seconds, in milliseconds. In whole seconds, which is what it was until
+        # 2026-11-02, all devices fell in the same part of each second and arrived in tight groups
+        # (notes/experiencias/2026-11-03-box-t1).
+        MS=$(( $(od -An -N4 -tu4 < /dev/urandom | tr -d ' ') % (P * 1000) ))
+        espera $((MS / 1000)) || exit 0
+        sleep "0.$(printf '%03d' $((MS % 1000)))"
         while [ "$(date +%s)" -lt "$FIM" ]; do
             ping -c 1 -W 2 -q -I "$IF" "$DESTINO" >/dev/null 2>&1
             espera "$P" || break

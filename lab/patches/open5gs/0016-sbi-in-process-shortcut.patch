@@ -1,0 +1,528 @@
+In-process SBI shortcut for the AMF+SMF box (technique T2), off by default
+
+With box.sbi_in_process: true in the YAML, requests between the box's parts skip
+HTTP/2 and sockets. They keep the SBI structures and JSON. Separate NFs never reach
+this path, because only the box marks a client as in-process, and T1 and T2 run on
+one build.
+
+ogs_sbi_client_send_request is the client-side hook, because other send paths bypass
+ogs_sbi_send_request_to_client. On the server side, requests get streams on two
+socketless sessions in the HTTP/2 backend, so the NF handlers do not change:
+- the request is copied at send, because callers free theirs right after sending;
+- the response changes hands, with its method and URI filled from the request;
+- the stream closes at the end of the box's queue-drain loop, because the handler
+  keeps using the request after sending the response.
+The design and its alternatives are in notes/adr/0004.
+
+Measured against the reference, separate AMF and SMF with no SCP and patches up to
+0013 (notes/experiencias/2026-11-02-box-t2, factory, 100 devices, 3 interleaved
+runs): same NGAP and PFCP per procedure. CPU per procedure 1.47 -> 0.86 ms (-41%).
+Wake-up median 1.38 -> 0.67 ms, p95 2.38 -> 1.49 ms. Sleep median 1.83 -> 1.11 ms,
+p95 4.28 -> 2.69 ms. Memory at rest 168.0 -> 157.1 MiB. Memory growth per procedure
+4.08 -> 2.69 KiB. Cycle profile of AMF and SMF 2308 -> 1034 us per cycle, 1 run each.
+Against T1 on one image, CPU per procedure 1.36 -> 0.86 ms (-37%).
+
+Mass registration + session at 100 UEs does not improve: 349 -> 387 ms with
+overlapping ranges, against the same code as separate NFs, because 23 of 26 requests
+per device stay external. After a core restart, 14 NGAP and 10 PFCP per device, as
+before.
+
+Commit 1e6449206 on the fork's panic/v2.8.0 branch.
+
+diff --git a/lib/sbi/client.c b/lib/sbi/client.c
+index 30f630f54..a01f2b15b 100644
+--- a/lib/sbi/client.c
++++ b/lib/sbi/client.c
+@@ -796,6 +796,9 @@ bool ogs_sbi_client_send_request(
+     }
+     ogs_debug("[%s] %s", request->h.method, request->h.uri);
+ 
++    if (client->in_process)
++        return ogs_sbi_server_deliver_local(client_cb, request, data);
++
+     conn = connection_add(client, client_cb, request, data);
+     if (!conn) {
+         ogs_error("connection_add() failed");
+diff --git a/lib/sbi/client.h b/lib/sbi/client.h
+index 91aa1a862..f89d8b055 100644
+--- a/lib/sbi/client.h
++++ b/lib/sbi/client.h
+@@ -90,6 +90,12 @@ typedef struct ogs_sbi_client_s {
+ 
+     char *resolve;
+ 
++    /*
++     * PANIC, technique T2 (notes/adr/0004): this client is the process's own
++     * server. Requests go to it without HTTP/2. Only a box sets this.
++     */
++    bool in_process;
++
+     ogs_timer_t     *t_curl;            /* timer for CURL */
+     ogs_list_t      connection_list;    /* CURL connection list */
+ 
+diff --git a/lib/sbi/mhd-server.c b/lib/sbi/mhd-server.c
+index 0660ba8da..92d0100c3 100644
+--- a/lib/sbi/mhd-server.c
++++ b/lib/sbi/mhd-server.c
+@@ -65,6 +65,9 @@ const ogs_sbi_server_actions_t ogs_mhd_server_actions = {
+ 
+     xact_attach,
+     xact_detach,
++
++    NULL,
++    NULL,
+ };
+ 
+ static void run(short when, ogs_socket_t fd, void *data);
+diff --git a/lib/sbi/nghttp2-server.c b/lib/sbi/nghttp2-server.c
+index 768c59836..0259f4a0a 100644
+--- a/lib/sbi/nghttp2-server.c
++++ b/lib/sbi/nghttp2-server.c
+@@ -46,6 +46,11 @@ static void *stream_find_by_id(ogs_pool_id_t id);
+ static void xact_attach(ogs_sbi_stream_t *stream, ogs_sbi_xact_t *xact);
+ static void xact_detach(ogs_sbi_xact_t *xact);
+ 
++static bool deliver_local(ogs_sbi_server_t *server,
++        int (*client_cb)(int status, ogs_sbi_response_t *response, void *data),
++        ogs_sbi_request_t *sent, void *data);
++static void close_local(void);
++
+ const ogs_sbi_server_actions_t ogs_nghttp2_server_actions = {
+     server_init,
+     server_final,
+@@ -64,6 +69,9 @@ const ogs_sbi_server_actions_t ogs_nghttp2_server_actions = {
+ 
+     xact_attach,
+     xact_detach,
++
++    deliver_local,
++    close_local,
+ };
+ 
+ struct h2_settings {
+@@ -111,12 +119,26 @@ typedef struct ogs_sbi_stream_s {
+      * than lingering until the SBI client wait timeout.
+      */
+     ogs_list_t              xact_list;
++
++    /* Only on a local stream: who gets the response */
++    ogs_sbi_client_cb_f     client_cb;
++    void                    *client_data;
+ } ogs_sbi_stream_t;
+ 
++/*
++ * PANIC, technique T2 (notes/adr/0004): the streams of requests from this
++ * process belong to these two sessions, which have no socket. A stream is in
++ * local_open until it is answered, and then in local_closing until the event
++ * loop is done with the handler that answered: as with HTTP/2, where the
++ * stream closes after the socket write, the request outlives the send.
++ */
++static ogs_sbi_session_t local_open, local_closing;
++
+ static void session_remove(ogs_sbi_session_t *sbi_sess);
+ static void session_remove_all(ogs_sbi_server_t *server);
+ 
+ static void stream_remove(ogs_sbi_stream_t *stream);
++static void stream_remove_all(ogs_sbi_session_t *sbi_sess);
+ 
+ static void accept_handler(short when, ogs_socket_t fd, void *data);
+ static void recv_handler(short when, ogs_socket_t fd, void *data);
+@@ -500,6 +522,9 @@ static void server_stop(ogs_sbi_server_t *server)
+     if (server->node.sock)
+         ogs_sock_destroy(server->node.sock);
+ 
++    stream_remove_all(&local_open);
++    stream_remove_all(&local_closing);
++
+     session_remove_all(server);
+ }
+ 
+@@ -735,6 +760,31 @@ static bool server_send_rspmem_persistent(
+     return true;
+ }
+ 
++/* The response changes hands: the client's callback now owns it */
++static bool send_response_local(
++        ogs_sbi_stream_t *stream, ogs_sbi_response_t *response)
++{
++    if (stream->session != &local_open) {
++        ogs_error("Local stream answered twice [%d]", response->status);
++        ogs_sbi_response_free(response);
++        return false;
++    }
++
++    /* What check_multi_info() in client.c fills in */
++    response->h.method = ogs_strdup(stream->request->h.method);
++    ogs_assert(response->h.method);
++    response->h.uri = ogs_strdup(stream->request->h.uri);
++    ogs_assert(response->h.uri);
++
++    ogs_list_remove(&local_open.stream_list, stream);
++    ogs_list_add(&local_closing.stream_list, stream);
++    stream->session = &local_closing;
++
++    stream->client_cb(OGS_OK, response, stream->client_data);
++
++    return true;
++}
++
+ static bool server_send_response(
+         ogs_sbi_stream_t *stream, ogs_sbi_response_t *response)
+ {
+@@ -742,6 +792,10 @@ static bool server_send_response(
+ 
+     ogs_assert(response);
+ 
++    if (stream && (stream->session == &local_open ||
++                stream->session == &local_closing))
++        return send_response_local(stream, response);
++
+     rc = server_send_rspmem_persistent(stream, response);
+ 
+     ogs_sbi_response_free(response);
+@@ -906,6 +960,140 @@ static void *stream_find_by_id(ogs_pool_id_t id)
+     return ogs_pool_find_by_id(&stream_pool, id);
+ }
+ 
++/* The value of :path: the URI, with its query going to the parameters */
++static int request_set_path(ogs_sbi_request_t *request, char *path)
++{
++    char *saveptr = NULL, *query;
++#define MAX_NUM_OF_PARAM_IN_QUERY 16
++    struct yuarel_param params[MAX_NUM_OF_PARAM_IN_QUERY+2];
++    int j;
++
++    ogs_assert(request->h.uri == NULL);
++    request->h.uri = ogs_sbi_parse_uri(path, "?", &saveptr);
++    ogs_assert(request->h.uri);
++
++    memset(params, 0, sizeof(params));
++
++    query = ogs_sbi_parse_uri(NULL, "?", &saveptr);
++    if (query && *query && strlen(query))
++        yuarel_parse_query(query, '&', params, MAX_NUM_OF_PARAM_IN_QUERY+1);
++
++    j = 0;
++    while(params[j].key && params[j].val) {
++        if (j >= MAX_NUM_OF_PARAM_IN_QUERY) {
++            ogs_error("Too many query params (max=%d)",
++                    MAX_NUM_OF_PARAM_IN_QUERY);
++
++            ogs_free(query);
++
++            return OGS_ERROR;
++        }
++
++        if (strlen(params[j].key))
++            ogs_sbi_header_set(request->http.params,
++                    params[j].key, params[j].val);
++        else
++            ogs_warn("No KEY in Query-Parms");
++
++        j++;
++    }
++
++    ogs_free(query);
++
++    return OGS_OK;
++}
++
++/*
++ * The stream's request is a copy, because callers may free theirs right after
++ * sending, and the server keeps what it would have read from HTTP/2. Delivering
++ * only queues an event: no state machine runs inside this call.
++ */
++static bool deliver_local(ogs_sbi_server_t *server,
++        int (*client_cb)(int status, ogs_sbi_response_t *response, void *data),
++        ogs_sbi_request_t *sent, void *data)
++{
++    ogs_sbi_stream_t *stream = NULL;
++    ogs_sbi_request_t *request = NULL;
++    ogs_hash_index_t *hi = NULL;
++    char *path = NULL;
++    int rv;
++
++    ogs_assert(server);
++    ogs_assert(server->cb);
++    ogs_assert(client_cb);
++    ogs_assert(sent);
++    ogs_assert(sent->h.method);
++    ogs_assert(sent->h.uri);
++
++    local_open.server = server;
++    local_closing.server = server;
++
++    stream = stream_add(&local_open, 0);
++    if (!stream) {
++        ogs_error("stream_add() failed");
++        return false;
++    }
++
++    stream->client_cb = client_cb;
++    stream->client_data = data;
++
++    request = stream->request;
++
++    request->h.method = ogs_strdup(sent->h.method);
++    ogs_assert(request->h.method);
++
++    /* http://host:port/path, as the client has it, without scheme and host */
++    path = strstr(sent->h.uri, "://");
++    path = path ? strchr(path + 3, '/') : sent->h.uri;
++    ogs_assert(path);
++    path = ogs_strdup(path);
++    ogs_assert(path);
++    rv = request_set_path(request, path);
++    ogs_free(path);
++
++    if (rv != OGS_OK) {
++        ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_BAD_REQUEST, NULL,
++                "Too many query parameters", NULL, NULL);
++        return true;
++    }
++
++    for (hi = ogs_hash_first(sent->http.params);
++            hi; hi = ogs_hash_next(hi))
++        ogs_sbi_header_set(request->http.params,
++                ogs_hash_this_key(hi), ogs_hash_this_val(hi));
++
++    /* Whoever reads these compares without case (RFC 2616, message.c) */
++    for (hi = ogs_hash_first(sent->http.headers);
++            hi; hi = ogs_hash_next(hi))
++        ogs_sbi_header_set(request->http.headers,
++                ogs_hash_this_key(hi), ogs_hash_this_val(hi));
++
++    if (sent->http.content && sent->http.content_length) {
++        request->http.content = ogs_malloc(sent->http.content_length + 1);
++        ogs_assert(request->http.content);
++        memcpy(request->http.content,
++                sent->http.content, sent->http.content_length);
++        request->http.content[sent->http.content_length] = '\0';
++        request->http.content_length = sent->http.content_length;
++    }
++
++    if (server->cb(request, OGS_UINT_TO_POINTER(stream->id)) != OGS_OK) {
++        /* ogs_sbi_server_handler() freed it, and stream_remove() frees one */
++        stream->request = ogs_sbi_request_new();
++        ogs_assert(stream->request);
++        stream_remove(stream);
++        return false;
++    }
++
++    return true;
++}
++
++static void close_local(void)
++{
++    stream_remove_all(&local_closing);
++}
++
+ static ogs_sbi_session_t *session_add(
+         ogs_sbi_server_t *server, ogs_sock_t *sock)
+ {
+@@ -1473,49 +1661,17 @@ static int on_header(nghttp2_session *session, const nghttp2_frame *frame,
+ 
+     if (namebuf.len == sizeof(PATH) - 1 &&
+             memcmp(PATH, namebuf.base, namebuf.len) == 0) {
+-        char *saveptr = NULL, *query;
+-#define MAX_NUM_OF_PARAM_IN_QUERY 16
+-        struct yuarel_param params[MAX_NUM_OF_PARAM_IN_QUERY+2];
+-        int j;
+-
+-        ogs_assert(request->h.uri == NULL);
+-        request->h.uri = ogs_sbi_parse_uri(valuestr, "?", &saveptr);
+-        ogs_assert(request->h.uri);
+-
+-        memset(params, 0, sizeof(params));
+-
+-        query = ogs_sbi_parse_uri(NULL, "?", &saveptr);
+-        if (query && *query && strlen(query))
+-            yuarel_parse_query(query, '&', params, MAX_NUM_OF_PARAM_IN_QUERY+1);
+-
+-        j = 0;
+-        while(params[j].key && params[j].val) {
+-            if (j >= MAX_NUM_OF_PARAM_IN_QUERY) {
+-                ogs_error("Too many query params (max=%d)",
+-                        MAX_NUM_OF_PARAM_IN_QUERY);
+-                ogs_sbi_server_send_error(stream,
+-                        OGS_SBI_HTTP_STATUS_BAD_REQUEST, NULL,
+-                        "Too many query parameters", NULL, NULL);
++        if (request_set_path(request, valuestr) != OGS_OK) {
++            ogs_sbi_server_send_error(stream,
++                    OGS_SBI_HTTP_STATUS_BAD_REQUEST, NULL,
++                    "Too many query parameters", NULL, NULL);
+ 
+-                ogs_free(query);
++            ogs_free(namestr);
++            ogs_free(valuestr);
+ 
+-                ogs_free(namestr);
+-                ogs_free(valuestr);
+-
+-                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+-            }
+-
+-            if (strlen(params[j].key))
+-                ogs_sbi_header_set(request->http.params,
+-                        params[j].key, params[j].val);
+-            else
+-                ogs_warn("No KEY in Query-Parms");
+-
+-            j++;
++            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+         }
+ 
+-        ogs_free(query);
+-
+     } else if (namebuf.len == sizeof(METHOD) - 1 &&
+             memcmp(METHOD, namebuf.base, namebuf.len) == 0) {
+ 
+diff --git a/lib/sbi/server.c b/lib/sbi/server.c
+index 367035e50..d06b60a0e 100644
+--- a/lib/sbi/server.c
++++ b/lib/sbi/server.c
+@@ -184,6 +184,26 @@ bool ogs_sbi_server_send_response(
+     return ogs_sbi_server_actions.send_response(stream, response);
+ }
+ 
++bool ogs_sbi_server_deliver_local(
++        int (*client_cb)(int status, ogs_sbi_response_t *response, void *data),
++        ogs_sbi_request_t *request, void *data)
++{
++    ogs_sbi_server_t *server = ogs_sbi_server_first();
++
++    ogs_assert(server);
++    ogs_assert(ogs_sbi_server_actions.deliver_local);
++
++    return ogs_sbi_server_actions.deliver_local(
++            server, client_cb, request, data);
++}
++
++void ogs_sbi_server_close_local(void)
++{
++    ogs_assert(ogs_sbi_server_actions.close_local);
++
++    ogs_sbi_server_actions.close_local();
++}
++
+ bool ogs_sbi_server_send_problem(
+         ogs_sbi_stream_t *stream, OpenAPI_problem_details_t *problem)
+ {
+diff --git a/lib/sbi/server.h b/lib/sbi/server.h
+index e8efb617f..25316c28e 100644
+--- a/lib/sbi/server.h
++++ b/lib/sbi/server.h
+@@ -81,6 +81,18 @@ typedef struct ogs_sbi_server_actions_s {
+      */
+     void (*xact_attach)(ogs_sbi_stream_t *stream, ogs_sbi_xact_t *xact);
+     void (*xact_detach)(ogs_sbi_xact_t *xact);
++
++    /*
++     * PANIC, technique T2 (notes/adr/0004): a request from this process
++     * reaches the server, and its response the client, without HTTP/2.
++     * Only the HTTP/2 backend has them. The caller of deliver_local keeps
++     * the request. close_local closes the streams already answered.
++     */
++    bool (*deliver_local)(ogs_sbi_server_t *server,
++            int (*client_cb)(
++                int status, ogs_sbi_response_t *response, void *data),
++            ogs_sbi_request_t *request, void *data);
++    void (*close_local)(void);
+ } ogs_sbi_server_actions_t;
+ 
+ void ogs_sbi_server_init(int num_of_session_pool, int num_of_stream_pool);
+@@ -112,6 +124,11 @@ bool ogs_sbi_server_send_error(ogs_sbi_stream_t *stream,
+ bool ogs_sbi_server_send_problem(
+         ogs_sbi_stream_t *stream, OpenAPI_problem_details_t *problem);
+ 
++bool ogs_sbi_server_deliver_local(
++        int (*client_cb)(int status, ogs_sbi_response_t *response, void *data),
++        ogs_sbi_request_t *request, void *data);
++void ogs_sbi_server_close_local(void);
++
+ ogs_sbi_server_t *ogs_sbi_server_from_stream(ogs_sbi_stream_t *stream);
+ 
+ ogs_pool_id_t ogs_sbi_id_from_stream(ogs_sbi_stream_t *stream);
+diff --git a/src/box/amf-smf.c b/src/box/amf-smf.c
+index 5e38c7053..4304dff54 100644
+--- a/src/box/amf-smf.c
++++ b/src/box/amf-smf.c
+@@ -3,7 +3,9 @@
+  *
+  * One YAML with the sections global, amf and smf (notes/adr/0003): one SBI
+  * server, one NRF client and one metrics server, all under amf. Only the AMF
+- * registers in the NRF; the SMF is a local instance (notes/adr/0002).
++ * registers in the NRF; the SMF is a local instance (notes/adr/0002). The
++ * parts talk over HTTP/2 on lo (technique T1) or, with box.sbi_in_process,
++ * without it (technique T2, notes/adr/0004).
+  */
+ 
+ #include "ogs-sctp.h"
+@@ -26,6 +28,36 @@ static const box_part_t parts[] = {
+ 
+ static int initialized = 0;
+ 
++/* box.sbi_in_process: technique T2 instead of T1 (notes/adr/0004) */
++static bool sbi_in_process(void)
++{
++    yaml_document_t *document = ogs_app()->document;
++    ogs_yaml_iter_t root_iter, box_iter;
++    bool enabled = false;
++
++    ogs_assert(document);
++
++    ogs_yaml_iter_init(&root_iter, document);
++    while (ogs_yaml_iter_next(&root_iter)) {
++        const char *root_key = ogs_yaml_iter_key(&root_iter);
++        ogs_assert(root_key);
++        if (strcmp(root_key, "box"))
++            continue;
++
++        ogs_yaml_iter_recurse(&root_iter, &box_iter);
++        while (ogs_yaml_iter_next(&box_iter)) {
++            const char *box_key = ogs_yaml_iter_key(&box_iter);
++            ogs_assert(box_key);
++            if (!strcmp(box_key, "sbi_in_process"))
++                enabled = ogs_yaml_iter_bool(&box_iter);
++            else
++                ogs_warn("unknown key `%s`", box_key);
++        }
++    }
++
++    return enabled;
++}
++
+ int app_initialize(const char *const argv[])
+ {
+     int rv;
+@@ -94,6 +126,15 @@ int app_initialize(const char *const argv[])
+     /* The SMF part reaches the AMF part through self, which has no client */
+     ogs_sbi_client_associate(ogs_sbi_self()->nf_instance);
+ 
++    /* The local SMF instance has the same address, so the same client */
++    if (sbi_in_process()) {
++        ogs_sbi_client_t *client =
++            NF_INSTANCE_CLIENT(ogs_sbi_self()->nf_instance);
++        ogs_assert(client);
++        client->in_process = true;
++        ogs_info("SBI between the parts: in-process");
++    }
++
+     smf_part_subscribe();
+ 
+     rv = box_start(parts, OGS_ARRAY_SIZE(parts));
+diff --git a/src/box/box.c b/src/box/box.c
+index a3703820d..a0414bac8 100644
+--- a/src/box/box.c
++++ b/src/box/box.c
+@@ -107,6 +107,9 @@ static void box_main(void *data)
+             part_of_event(e)->dispatch(e);
+             ogs_event_free(e);
+         }
++
++        /* Technique T2: no handler is using the streams answered in-process */
++        ogs_sbi_server_close_local();
+     }
+ done:
+ 
