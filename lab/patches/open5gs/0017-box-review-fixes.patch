@@ -1,0 +1,124 @@
+Box review fixes: drop replies whose transaction is gone, count unanswered local streams
+
+Found in the code review of the box (notes/core/revisao-codigo.md, items 13, 23 and 26).
+
+- src/box/box.c: when a reply or a client-wait timer finds its transaction gone, the
+  box logs, frees the reply and calls no state machine. It used to hand it to the
+  first part, the AMF, which aborts on a service it does not know: a PCF reply that
+  reached the SMF part after its 10 s wait aborted the whole box. Both NFs only log
+  this case, so nothing is lost.
+- lib/sbi/nghttp2-server.c: when a box with T2 stops, it logs how many local streams
+  were never answered. Unlike on HTTP/2, nothing else closes such a stream.
+- src/smf/init.c: the comment on smf_part_subscribe says which subscriptions the box
+  keeps, and why it drops namf_comm.
+
+Tested (notes/experiencias/2026-11-05-resposta-tardia, 2026-11-09-streams-locais): a
+PCF reply delayed by 10.4 s aborted the box in 2 of 2 runs before the fix, while the
+separate SMF only logged. With the fix the box kept running in 3 of 3 runs, with T1
+and T2. The factory story on the fixed box gives the same counts as on 2026-11-03
+(499 NGAP, 108 SBI, 248 PFCP) and 0 local streams never answered.
+
+Commit 76ce428c2 on the fork's panic/v2.8.0 branch.
+
+diff --git a/lib/sbi/nghttp2-server.c b/lib/sbi/nghttp2-server.c
+index 0259f4a0a..e40752d9b 100644
+--- a/lib/sbi/nghttp2-server.c
++++ b/lib/sbi/nghttp2-server.c
+@@ -522,6 +522,11 @@ static void server_stop(ogs_sbi_server_t *server)
+     if (server->node.sock)
+         ogs_sock_destroy(server->node.sock);
+ 
++    /* Unlike on HTTP/2, nothing closes a local stream that is never answered */
++    if (local_open.server)
++        ogs_info("Local streams never answered: %d",
++                ogs_list_count(&local_open.stream_list));
++
+     stream_remove_all(&local_open);
+     stream_remove_all(&local_closing);
+ 
+diff --git a/src/box/box.c b/src/box/box.c
+index a0414bac8..185cb6b01 100644
+--- a/src/box/box.c
++++ b/src/box/box.c
+@@ -5,7 +5,8 @@
+  *   - private events: by number, each part has its own range;
+  *   - SBI requests: by the path of the URI;
+  *   - SBI responses and client-wait timers: by the requester of the transaction;
+- *   - NRF management (responses and timers): the first part.
++ *   - NRF management (responses and timers): the first part;
++ *   - responses and client-wait timers whose transaction is gone: nobody.
+  */
+ 
+ #include "ogs-app.h"
+@@ -25,17 +26,25 @@ static const box_part_t *part_of_xact(void *data)
+     ogs_sbi_xact_t *xact = NULL;
+     int i;
+ 
+-    if (xact_id >= OGS_MIN_POOL_ID && xact_id <= OGS_MAX_POOL_ID)
+-        xact = ogs_sbi_xact_find_by_id(xact_id);
++    if (xact_id < OGS_MIN_POOL_ID || xact_id > OGS_MAX_POOL_ID)
++        return &parts[0];
+ 
+-    if (xact) {
+-        for (i = 0; i < num_of_parts; i++) {
+-            if (parts[i].nf_type == xact->requester_nf_type)
+-                return &parts[i];
+-        }
++    xact = ogs_sbi_xact_find_by_id(xact_id);
++    if (!xact) {
++        /*
++         * The box drops the event. The NFs only log this case, but the first
++         * part may not know a later part's service, and its state machine would
++         * abort on it (src/amf/amf-sm.c:707).
++         */
++        ogs_error("SBI transaction has already been removed [%d]", xact_id);
++        return NULL;
++    }
++
++    for (i = 0; i < num_of_parts; i++) {
++        if (parts[i].nf_type == xact->requester_nf_type)
++            return &parts[i];
+     }
+ 
+-    /* The transaction is gone: any state machine reports it the same way */
+     return &parts[0];
+ }
+ 
+@@ -93,6 +102,7 @@ static void box_main(void *data)
+ 
+         for ( ;; ) {
+             ogs_event_t *e = NULL;
++            const box_part_t *part = NULL;
+ 
+             rv = ogs_queue_trypop(ogs_app()->queue, (void**)&e);
+             ogs_assert(rv != OGS_ERROR);
+@@ -104,7 +114,11 @@ static void box_main(void *data)
+                 break;
+ 
+             ogs_assert(e);
+-            part_of_event(e)->dispatch(e);
++            part = part_of_event(e);
++            if (part)
++                part->dispatch(e);
++            else if (e->id == OGS_EVENT_SBI_CLIENT)
++                ogs_sbi_response_free(e->sbi.response);
+             ogs_event_free(e);
+         }
+ 
+diff --git a/src/smf/init.c b/src/smf/init.c
+index e5ff5edef..9ba19f5b4 100644
+--- a/src/smf/init.c
++++ b/src/smf/init.c
+@@ -195,8 +195,10 @@ int smf_part_open(void)
+ }
+ 
+ /*
+- * Inside a box, only what the box's other NFs do not subscribe to already. The
+- * PCF allows only the SMF on this service, so the subscription must say SMF.
++ * Inside a box, the AMF part already subscribes to SEPP, nudm_sdm and nudm_uecm.
++ * namf_comm is dropped: the box's AMF is self, and the NRF does not notify a
++ * subscriber about itself. This one stays, and must say SMF, because the PCF
++ * allows only the SMF on this service.
+  */
+ void smf_part_subscribe(void)
+ {

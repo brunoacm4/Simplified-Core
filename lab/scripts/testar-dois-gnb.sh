@@ -7,13 +7,16 @@
 #              pelo outro gNB? o gNB antigo fica com o contexto?
 # Cada passo fica no .eventos para o analisar-grupo1.py.
 #
-# Uso (a partir de lab/): [DUAS_TA=1] ./scripts/testar-dois-gnb.sh <pasta>   (DUAS_TA: gNB 2 no TAC 2, variante duas-ta)
+# Uso (a partir de lab/): [DUAS_TA=1] [VARIANTE=sem-scp] [BRACO=t2] ./scripts/testar-dois-gnb.sh <pasta>   (DUAS_TA: gNB 2 no TAC 2, variante duas-ta)
 set -u
 OUT=$(realpath -m "$1"); mkdir -p "$OUT"
 cd "$(dirname "$0")/.."
-export COMPOSE_FILE=docker-compose.yml:variantes/idle/compose.yml:variantes/dois-gnb/compose.yml${DUAS_TA:+:variantes/duas-ta/compose.yml}
+VARIANTE=${VARIANTE:-baseline}
+F=docker-compose.yml
+[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml
+export COMPOSE_FILE=$F:variantes/idle/compose.yml:variantes/dois-gnb/compose.yml${DUAS_TA:+:variantes/duas-ta/compose.yml}
 NOME=dois-gnb${DUAS_TA:+-duas-ta}
-CORE="nrf scp amf smf upf ausf udm udr pcf nssf bsf"
+CORE=$(docker compose config --services | grep -xE 'nrf|scp|amf|smf|upf|ausf|udm|udr|pcf|nssf|bsf' | tr '\n' ' ')
 agora() { date +%s.%N; }
 marca() { echo "$1 $(agora) $2" >> "$OUT/$NOME.eventos"; }
 ue() { docker compose exec -T ue "$@"; }

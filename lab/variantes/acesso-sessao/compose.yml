@@ -8,6 +8,7 @@
 #   persist     the options of the fase1 variant's persist arm (T3512 = 60 s, patches 0007-0009 and the
 #               persistent context), technique T1
 #   persist-t2  the same, technique T2
+#   t3512-60s-t2  t2 with T3512 = 60 s, for scripts/historia-fabrica.sh
 #
 # Use (from lab/), on top of the baseline compose:
 #   docker compose -f docker-compose.yml -f variantes/acesso-sessao/compose.yml up -d

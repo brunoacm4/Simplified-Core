@@ -1,0 +1,31 @@
+SCTP: set SCTP_NODELAY on the gNB's socket
+
+Without it, the kernel holds the gNB's SCTP messages until the AMF's delayed SACK, up
+to 200 ms, and then sends them together. This clustered arrivals at the core,
+inflated the tail of every arm, and cost about 200 ms of a single device's
+registration and session. Bruno chose this in the gNB rather than a 1 ms SACK delay
+in the AMF, so that the origem arm stays Open5GS as shipped (notes/decisoes.md §7.5).
+
+Measured with the 10 ms tick (notes/experiencias/2026-11-03-tique-gnb, one run per
+arm): registration + session of 1 UE on origem 225.3 -> 23.9 ms. On the factory,
+wake-up p95 for origem / sem-scp / T2 goes from 3.12 / 2.02 / 1.53 ms to 2.12 / 1.51 /
+0.71 ms. NGAP, SBI and PFCP counts do not change.
+
+Commit d926554 on the fork's panic/v3.3.0 branch.
+
+diff --git a/src/lib/sctp/internal.cpp b/src/lib/sctp/internal.cpp
+index 403eb86..7efc139 100644
+--- a/src/lib/sctp/internal.cpp
++++ b/src/lib/sctp/internal.cpp
+@@ -93,6 +93,11 @@ void SetInitOptions(int sd, int maxRxStreams, int maxTxStreams, int maxAttempts,
+ 
+     if (setsockopt(sd, IPPROTO_SCTP, SCTP_INITMSG, &init, (socklen_t)sizeof(struct sctp_initmsg)) < 0)
+         ThrowError("SCTP SCTP_INITMSG option failed");
++
++    // Send each message at once. Without this, the kernel holds messages until the peer's delayed SACK, up to 200 ms.
++    int nodelay = 1;
++    if (setsockopt(sd, IPPROTO_SCTP, SCTP_NODELAY, &nodelay, (socklen_t)sizeof(nodelay)) < 0)
++        ThrowError("SCTP SCTP_NODELAY option failed");
+ }
+ 
+ void SetEventOptions(int sd)

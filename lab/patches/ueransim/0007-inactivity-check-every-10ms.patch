@@ -1,0 +1,50 @@
+gNB: check inactivity every 10 ms instead of every second
+
+The inactivity timer of patch 0003 was checked once per second, so every UE whose
+timer expired within that second was released at the same moment. The core saw
+sleeps in groups, which shaped every latency measured on the factory until then
+(notes/experiencias/2026-11-02-box-t2). With a 10 ms check, each UE is released when
+its own timer expires.
+
+Measured (notes/experiencias/2026-11-03-tique-gnb, one run per arm): the 1 s peak in
+sleeps goes away. Arrivals stay clustered, because of the SCTP hold that patch 0008
+removes.
+
+Commit 1a78246 on the fork's panic/v3.3.0 branch.
+
+diff --git a/src/gnb/gtp/task.cpp b/src/gnb/gtp/task.cpp
+index 911f149..dd071d6 100644
+--- a/src/gnb/gtp/task.cpp
++++ b/src/gnb/gtp/task.cpp
+@@ -18,7 +18,8 @@
+ #include <asn/ngap/ASN_NGAP_QosFlowSetupRequestItem.h>
+ 
+ static constexpr const int TIMER_ID_INACTIVITY_CHECK = 1;
+-static constexpr const int TIMER_PERIOD_INACTIVITY_CHECK = 1000;
++// Short, so each UE is released when its own timer expires. At 1000 ms, all expired UEs left together once per second.
++static constexpr const int TIMER_PERIOD_INACTIVITY_CHECK = 10;
+ 
+ namespace nr::gnb
+ {
+@@ -304,9 +305,9 @@ void GtpTask::markActivity(int ueId)
+         it->second->lastActivity = utils::CurrentTimeMillis();
+ }
+ 
+-// Corre uma vez por segundo. Pede a libertação dos UEs sem tráfego do utilizador há mais tempo do que
+-// o configurado. Só são considerados os UEs com sessão PDU, porque um UE a meio do registo ou do
+-// estabelecimento da sessão ainda não tem contexto aqui: nunca é cortado a meio de um procedimento.
++// Runs every TIMER_PERIOD_INACTIVITY_CHECK ms. Requests the release of UEs with no user traffic for longer than the
++// configured time. Only UEs with a PDU session count, because a UE in the middle of registration or session setup has
++// no context here yet, so it is never cut off mid-procedure.
+ void GtpTask::checkInactivity()
+ {
+     const int64_t inactivityMs = static_cast<int64_t>(m_base->config->inactivityTimer) * 1000LL;
+@@ -325,7 +326,7 @@ void GtpTask::checkInactivity()
+         m_logger->debug("UE[%d] inactive for %d seconds, requesting context release", ue->ueId,
+                         static_cast<int>((now - ue->lastActivity) / 1000LL));
+ 
+-        // Evita repetir o pedido a cada segundo enquanto o core responde.
++        // Do not repeat the request while the core responds: the next one is a whole inactivity period away.
+         ue->lastActivity = now;
+ 
+         auto w = std::make_unique<NmGnbGtpToNgap>(NmGnbGtpToNgap::UE_INACTIVE);

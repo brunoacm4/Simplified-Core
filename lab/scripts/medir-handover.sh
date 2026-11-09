@@ -4,15 +4,18 @@
 # Um ping de 10 em 10 ms do UE para o UPF (10.45.0.1) corre durante tudo, com a hora de cada resposta (-D),
 # para medir a interrupção de cada handover. Cada handover fica no .eventos (para o analisar-grupo1.py).
 #
-# Uso (a partir de lab/): [N=10] ./scripts/medir-handover.sh <pasta>
+# Uso (a partir de lab/): [N=10] [VARIANTE=sem-scp] [BRACO=t2] ./scripts/medir-handover.sh <pasta>
 # Saídas: handover.pcapng, .eventos, .ping (respostas com hora), .controlo (JSON de cada ação), handover-logs/
 set -u
 OUT=$(realpath -m "$1"); mkdir -p "$OUT"
 cd "$(dirname "$0")/.."
 N=${N:-10}
-export COMPOSE_FILE=docker-compose.yml:variantes/idle/compose.yml:variantes/packetrusher/compose.yml
+VARIANTE=${VARIANTE:-baseline}
+F=docker-compose.yml
+[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml
+export COMPOSE_FILE=$F:variantes/idle/compose.yml:variantes/packetrusher/compose.yml
 NOME=handover
-CORE="nrf scp amf smf upf ausf udm udr pcf nssf bsf"
+CORE=$(docker compose config --services | grep -xE 'nrf|scp|amf|smf|upf|ausf|udm|udr|pcf|nssf|bsf' | tr '\n' ' ')
 GNB=(000101 000102)
 agora() { date +%s.%N; }
 pr() { docker compose exec -T pr /packetrusher/packetrusher control --socket /tmp/pr.sock "$@" 2>&1; }

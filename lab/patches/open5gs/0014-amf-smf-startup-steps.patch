@@ -15,7 +15,10 @@ run separately. The box itself is patch 0015.
   has none. smf_sbi_build_profile() is extracted from smf_sbi_open (ADR 0002).
 - Start-up: the steps of amf_initialize/smf_initialize and of their terminate
   functions are extracted, and exported through src/amf/part.h and src/smf/part.h,
-  the only headers the box sees. The old functions call the steps in the old order.
+  the only headers the box sees. The old functions call the steps in the old order,
+  except in the SMF: the SBI context init and the SBI and metrics config parse now
+  run before the GTP and PFCP ones, and the SBI context final after them, because
+  what runs once per process stays outside the steps.
 
 Tested (notes/experiencias/2026-11-03-box-t1, 3 interleaved runs, no SCP): the same
 behaviour with separate NFs on this code. Mass registration 1200 NGAP and 2600 SBI

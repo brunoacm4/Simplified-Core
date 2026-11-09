@@ -112,7 +112,8 @@ amostra() {  # <ficheiro> <rótulo>
                 set -- "$@" -ex "printf \"pool_${p} %d\\n\", '$p'.size - '$p'.avail"
             done
             # The box variant runs the box's image, and its amf service the box binary
-            img=o2; bin=open5gs-${s}d
+            # IMAGEM_PERF: the auxiliary image must hold the same binaries as the core (origem needs its own)
+            img=${IMAGEM_PERF:-o2}; bin=open5gs-${s}d
             if ! echo "$CORE" | grep -qw smf; then
                 img=box; [ "$s" = amf ] && bin=open5gs-amfsmfd
             fi

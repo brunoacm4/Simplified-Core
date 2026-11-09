@@ -1,0 +1,24 @@
+# Open5GS as distributed: tag v2.8.0 with none of our patches, in the default configuration of the baseline (with SCP).
+# Same compiler options as the baseline (-O2), so it differs only in the patches. This is the reference for "against
+# Open5GS as shipped". Image only, so it combines with variants that change only configuration.
+#
+# Image, from a clean export of the tag:
+#   mkdir <dir> && git -C ../open5gs archive v2.8.0 | tar -x -C <dir>
+#   docker build --build-arg MESON_ARGS="--buildtype=debugoptimized -Dc_args=-fno-omit-frame-pointer" \
+#     -t core-simplified/open5gs:v2.8.0-origem -f images/open5gs/Dockerfile <dir>
+
+x-origem: &origem
+  image: core-simplified/open5gs:v2.8.0-origem
+
+services:
+  nrf: *origem
+  scp: *origem
+  amf: *origem
+  smf: *origem
+  upf: *origem
+  ausf: *origem
+  udm: *origem
+  udr: *origem
+  pcf: *origem
+  nssf: *origem
+  bsf: *origem
