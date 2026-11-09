@@ -42,3 +42,8 @@ RUN printf '/opt/open5gs/lib\n/opt/open5gs/lib/x86_64-linux-gnu\n' > /etc/ld.so.
 
 ENV PATH=/opt/open5gs/bin:$PATH
 WORKDIR /opt/open5gs
+
+# Provenance (notes/adr/0005): the fork's `git describe --tags --always --dirty`, passed by the build. The fork's
+# .dockerignore leaves out .git, so the build cannot find it by itself. lab/tests/test_l0_images.py checks it.
+ARG OPEN5GS_COMMIT=unknown
+LABEL org.opencontainers.image.revision=$OPEN5GS_COMMIT

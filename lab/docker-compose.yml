@@ -21,6 +21,8 @@ x-open5gs: &open5gs
     dockerfile: ../lab/images/open5gs/Dockerfile
     args:
       MESON_ARGS: "--buildtype=debugoptimized -Dc_args=-fno-omit-frame-pointer"
+      # Build with OPEN5GS_COMMIT=$(git -C ../open5gs describe --tags --always --dirty), so that the image records it
+      OPEN5GS_COMMIT: ${OPEN5GS_COMMIT:-unknown}
   restart: unless-stopped
 
 x-ueransim: &ueransim

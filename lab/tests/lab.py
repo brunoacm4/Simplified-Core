@@ -1,0 +1,112 @@
+"""Running the lab for L2 and L3 tests: arms, scenarios and what to read afterwards (notes/adr/0005)."""
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+from conftest import LAB
+
+OUT = LAB / 'tests' / 'out' / datetime.now().strftime('%Y-%m-%d-%H%M%S')
+
+# The three arms of every box measurement: Open5GS as shipped, separate NFs with our patches, and the box with T2
+ARMS = {
+    'origem': {'VARIANTE': 'origem'},
+    'sem-scp': {'VARIANTE': 'sem-scp'},
+    'box': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2'},
+}
+
+# Lines that must never appear in a core log
+BAD_LINES = re.compile(r'FATAL|should not be reached|ogs_queue_push\(\) failed|Assertion')
+
+
+def compose_file(arm):
+    v = ARMS[arm]['VARIANTE']
+    return 'docker-compose.yml' if v == 'baseline' else f'docker-compose.yml:variantes/{v}/compose.yml'
+
+
+def env(arm, **extra):
+    e = dict(os.environ, **ARMS[arm], COMPOSE_FILE=compose_file(arm))
+    e.update({k: str(v) for k, v in extra.items()})
+    return e
+
+
+def sh(args, arm=None, check=True, **extra):
+    """Runs a command from lab/, with the arm's compose files. Returns stdout as text."""
+    r = subprocess.run(args, cwd=LAB, env=env(arm, **extra) if arm else None, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)} exited {r.returncode}: {r.stderr[-2000:]}")
+    return r.stdout
+
+
+def down():
+    subprocess.run(['docker', 'compose', 'down', '--remove-orphans'], cwd=LAB, capture_output=True,
+                   env=dict(os.environ, COMPOSE_FILE='docker-compose.yml'))
+
+
+def ensure_subscribers(n):
+    """The scenarios need n subscribers with consecutive IMSIs in the lab's MongoDB volume."""
+    base = dict(os.environ, COMPOSE_FILE='docker-compose.yml')
+    subprocess.run(['docker', 'compose', 'up', '-d', 'mongodb'], cwd=LAB, env=base, check=True, capture_output=True)
+    # MongoDB refuses connections for a few seconds after it starts
+    for _ in range(30):
+        ping = subprocess.run(['docker', 'compose', 'exec', '-T', 'mongodb', 'mongosh', '--quiet', '--eval',
+                               'db.runCommand({ping: 1}).ok'], cwd=LAB, env=base, capture_output=True, text=True)
+        if ping.stdout.strip().endswith('1'):
+            break
+        time.sleep(1)
+    subprocess.run(['sh', 'scripts/add-subscribers.sh', str(n)], cwd=LAB, env=base, check=True, capture_output=True)
+
+
+def states(arm):
+    """Service name -> state, for every container of the arm."""
+    out = sh(['docker', 'compose', 'ps', '-a', '--format', '{{.Service}} {{.State}}'], arm)
+    return dict(l.split(' ', 1) for l in out.splitlines() if l)
+
+
+def logs(arm, service):
+    return re.sub(r'\x1b\[[0-9;]*m', '', sh(['docker', 'compose', 'logs', '--no-log-prefix', service], arm, check=False))
+
+
+def bad_lines(folder):
+    """{log file: [bad lines]} over a folder of saved logs."""
+    found = {}
+    for f in sorted(Path(folder).glob('*.log')):
+        hits = [l.strip()[:160] for l in f.read_text(errors='replace').splitlines() if BAD_LINES.search(l)]
+        if hits:
+            found[f.name] = hits[:5]
+    return found
+
+
+def unanswered_local_streams(arm):
+    """Stops the box and reads how many T2 local streams were never answered (patch 0017). None if not logged."""
+    sh(['docker', 'compose', 'stop', 'amf'], arm)
+    m = re.findall(r'Local streams never answered: (\d+)', logs(arm, 'amf'))
+    return int(m[-1]) if m else None
+
+
+def pfcp_messages(pcap):
+    """PFCP messages in a capture, without heartbeats."""
+    out = subprocess.run(['docker', 'run', '--rm', '-v', f'{pcap.parent}:/cap', '-w', '/cap', 'core-simplified/tshark:jammy',
+                          'tshark', '-r', pcap.name, '-Y', 'pfcp && !(pfcp.msg_type == 1 || pfcp.msg_type == 2)',
+                          '-T', 'fields', '-e', 'pfcp.msg_type'], capture_output=True, text=True, check=True).stdout
+    return len([l for l in out.splitlines() if l])
+
+
+def registration(arm, n_ues):
+    """Scenario S1: the core starts, n UEs register and open a session (scripts/capturar-registo.sh). Leaves the lab
+    down. Returns what the tests read."""
+    out = OUT / 'registo' / arm
+    out.mkdir(parents=True, exist_ok=True)
+    sh(['sh', 'scripts/capturar-registo.sh', str(out), arm], arm, N_UES=n_ues)
+    result = {'states': states(arm), 'streams': None}
+    if arm == 'box':
+        result['streams'] = unanswered_local_streams(arm)
+    down()
+    sh(['python3', 'scripts/analisar.py', str(out / f'{arm}.pcapng')], check=True)
+    result['metrics'] = json.loads((out / f'{arm}.metricas.json').read_text())
+    result['bad'] = bad_lines(out / f'{arm}-logs')
+    result['pfcp'] = pfcp_messages(out / f'{arm}.pcapng')
+    return result

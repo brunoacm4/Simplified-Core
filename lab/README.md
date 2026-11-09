@@ -33,6 +33,10 @@ docker compose down               # parar (o assinante fica no volume mongodb-da
 Capturar uma interface no host: `dumpcap -i br-n2 -w n2.pcapng` (sem sudo se o utilizador estiver no
 grupo `wireshark`), ou Wireshark na bridge.
 
+Tests that pass or fail (`notes/adr/0005`): `python3 -m pytest tests -m l0` (seconds) and `-m 'l2 or l3'` (about 5 min,
+uses the lab). See `tests/README.md`. To record the fork's commit in the image, build with
+`OPEN5GS_COMMIT=$(git -C ../open5gs describe --tags --always --dirty) docker compose build`.
+
 ## Forks (`patches/`)
 
 Os dois projetos são compilados a partir dos clones locais, cada um no seu ramo. As nossas
@@ -63,7 +67,8 @@ medidos no cabeçalho.
 | `0013-smf-contexto-persistente.patch` | O SMF guarda cada sessão (índice, DNN, QoS, IPv4), reconstrói-a no arranque com o mesmo índice e IP e recria a sessão N4 quando a associação PFCP sobe; a montagem das regras sai do handler do PCF | Fase 1b. Medido (0010–0013, 100 UEs, reinício do core): 26,5/28,0/6 → 14/6/10 por dispositivo, 0 autenticações, mesmo IP, CPU do primeiro envio −73%; no cenário fábrica 0 escritas e o mesmo CPU e latência. **Desligado por omissão** |
 | `0014-amf-smf-startup-steps.patch` | Prepares the AMF and the SMF to share a process: their start-up is split into exported steps (`part.h`), the SMF's event range moves, the clashing symbols go, and the requester type is explicit where the SMF sends | Phase 3, no change of behaviour with separate NFs. Measured (100 UEs): same counts, latency and memory; CPU per procedure +3%, cause unknown |
 | `0015-amf-smf-box.patch` | Binary `open5gs-amfsmfd`: AMF and SMF in one process and one thread, HTTP/2 still between them (technique T1). `src/box/` holds a generic dispatcher and a table of parts | Phase 3, first box. Measured (factory, 100 devices): CPU per procedure −13%, memory at rest −6.6 MiB. A procedure alone is faster (wake-up 1.25 → 1.13 ms), one that overlaps is slower (1.82 → 2.41 ms); mass registration + session at 100 UEs 327 → 395 ms. Restart still 14 NGAP and 10 PFCP per device. **Off by default** (`-Dbox=false`) |
-| `0016-sbi-in-process-shortcut.patch` | Technique T2: with `box.sbi_in_process: true` in the YAML, the requests between the box's parts skip HTTP/2 and sockets, and keep the SBI structures and JSON. The NF handlers do not change. Off by default, and separate NFs never reach it (`notes/adr/0004`). On the factory against T1: CPU per procedure 1.36 to 0.86 ms, wake-up median 1.19 to 0.67 ms |
+| `0016-sbi-in-process-shortcut.patch` | Technique T2: with `box.sbi_in_process: true` in the YAML, the requests between the box's parts skip HTTP/2 and sockets, and keep the SBI structures and JSON. The NF handlers do not change (`notes/adr/0004`) | Phase 3. Measured (factory, 100 devices, `notes/experiencias/2026-11-03-campanha`), `origem` / `sem-scp` → box: CPU per procedure 2.32 / 1.46 → 0.84 ms, wake-up p95 2.17 / 1.46 → 0.70 ms. **Off by default**, and separate NFs never reach it |
+| `0017-box-review-fixes.patch` | The box drops a reply whose transaction is gone, instead of handing it to the AMF; a T2 box logs at stop how many local streams were never answered; the comment on the SMF's subscription is corrected | Code review (`notes/core/revisao-codigo.md` items 13, 23, 26). A PCF reply arriving after the SMF's 10 s wait aborted the box in 2 of 2 runs; with the fix it kept running in 3 of 3 (`notes/experiencias/2026-11-05-resposta-tardia`) |
 
 ### UERANSIM (`patches/ueransim/`)
 
@@ -75,6 +80,8 @@ medidos no cabeçalho.
 | `0004-limpar-dados-pendentes-ao-ligar.patch` | Limpa o estado "dados de subida pendentes" ao entrar em CM-CONNECTED | Sem isto um dispositivo que transmita um pacote de cada vez só acorda **uma vez**: o sinalizador fica preso a `true` e os pacotes seguintes já não pedem ligação. Sintoma: `ps-list` mostra `data-pending: true` com o UE em CM-IDLE. Por corrigir no upstream |
 | `0005-gnb-voltar-a-ligar-ao-amf.patch` | Com `amfReconnect: N` no gnb.yaml, o gNB volta a ligar ao AMF de N em N segundos depois de perder a associação SCTP (ou se a primeira ligação falhar) e refaz o NG Setup, sem desligar as células | Sem isto, depois de um reinício do core o gNB fica sem AMF até ser reiniciado, ao contrário de um gNB real. Necessário para medir o reinício do core (fase 1b). **Desligado por omissão**; `amfReconnect: 2` na variante `idle` |
 | `0006-smc-derivacao-horizontal.patch` | Security Mode Command com K_AMF_change_flag conforme a TS 33.501: K_AMF' com o contador da mensagem enviada, contentor do Service Request certo, lista de números de sequência limpa com a chave nova | Três desvios que impediam o K_AMF novo do patch 0012 do Open5GS. Por corrigir no upstream |
+| `0007-inactivity-check-every-10ms.patch` | The gNB checks the inactivity timer of 0003 every 10 ms instead of every second | At 1 s, every UE that expired within the same second was released together, so the core saw sleeps in groups (`notes/experiencias/2026-11-03-tique-gnb`) |
+| `0008-sctp-nodelay.patch` | The gNB sets `SCTP_NODELAY` on its socket | The kernel held the gNB's messages until the AMF's delayed SACK, up to 200 ms: arrivals clustered and every arm's tail grew. Registration + session of 1 UE on `origem` 225.3 → 23.9 ms. Chosen over a 1 ms SACK delay in the AMF so that `origem` stays as shipped (`notes/decisoes.md` §7.5) |
 
 ### Montar a partir de uma máquina limpa
 
@@ -104,6 +111,7 @@ compose adicional (`docker compose -f docker-compose.yml -f variantes/<nome>/com
 
 | Variante | O que muda | Código? |
 |---|---|---|
+| `origem` | Open5GS as distributed: tag v2.8.0 with none of our patches, in the baseline's default configuration (with SCP), image `core-simplified/open5gs:v2.8.0-origem`. Reference for "against Open5GS as shipped" | No (image only) |
 | `sem-scp` | Sem SCP: as NFs falam diretamente entre si e usam a NRF (modelo B, TS 23.501 Anexo E) | Não (só configuração) |
 | `idle` | `inactivityTimer: 10` no gNB: os UEs adormecem 10 s depois do último pacote e acordam com um Service Request. Exercita o ciclo de inatividade | Sim (patch 0003 no UERANSIM) |
 | `t3512-30min` | T3512 de 30 min, acima do período de reporte dos dispositivos (candidato C10a) | Não (só configuração) |
