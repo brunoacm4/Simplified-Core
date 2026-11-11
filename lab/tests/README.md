@@ -9,7 +9,7 @@ Expectations come from outside the code under test: Open5GS as shipped, or a rul
 | Layer | Where | Status |
 |---|---|---|
 | L0 static: patches, uncommitted code, review rules, image provenance | `lab/tests/test_l0_*.py` | 12 tests |
-| L1 Open5GS's own tests (`meson test`) | The fork | Spike passed 15/15 suites on tag and fork (`notes/experiencias/2026-11-09-testes-open5gs/`). The box is not covered yet |
+| L1 Open5GS's own tests (`meson test`), on the default build and on the box build (`notes/adr/0006`) | The fork's `tests/`, run by `lab/tests/test_l1_open5gs.py` and `scenarios/l1.sh` | 33 tests, about 10 min, no lab |
 | L2 functional, on `origem`, `sem-scp` and the box | `lab/tests/test_l2_*.py` | Registration (16 tests, about 2.5 min), factory (14, about 11 min), mobility (10, about 15 min), the factory's whole story (23, about 63 min) |
 | L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (6 tests, about 2.5 min); five faults around the box (45 tests, about 11 min) |
 | L4 resources | Part of L2 and L3 | Unanswered T2 streams at stop; more to come |
@@ -24,8 +24,38 @@ check. L2 and L3 bring the lab up and down, so nothing else may use it meanwhile
 cd lab
 python3 -m pytest tests -m l0             # seconds
 python3 -m pytest tests -m '(l2 or l3) and not slow'   # about 5 min, uses the lab
-python3 -m pytest tests -m slow                        # about 2 h: factory, mobility, story, faults
+python3 -m pytest tests -m l1             # about 10 min, Docker only: Open5GS's own tests, two builds
+python3 -m pytest tests -m 'slow and not l1'          # about 2 h: factory, mobility, story, faults
 ```
+
+L1 copies the fork's working tree, builds it twice in the build image and deletes the builds at the end; it needs about
+1.5 GB of free disk while it runs.
+
+## L1 tests
+
+`scenarios/l1.sh` builds the fork twice and runs each of the 15 suites on its own, killing any NF a suite leaves
+running:
+- **default:** separate NFs, the test configs as shipped;
+- **box:** `-Dbox=true`. The 5GC suites start `open5gs-amfsmfd` in place of the first AMF and the SMF, with configs
+  generated without SCP and with `box.sbi_in_process` (fork: `tests/app/`, `configs/box-test-config.py`).
+
+| Test | Checks |
+|---|---|
+| `test_every_suite_ran` | All 15 suites ran on each build |
+| `test_suite_ends_as_expected` | Each suite passes, or fails with exactly its known signature and nothing else; a known failure that starts passing fails too |
+| `test_box_configs_run_the_product` | The box build's 5GC configs have no SCP client and turn T2 on; the default build's have no box section |
+
+Known failures, box build only (`KNOWN` in `test_l1_open5gs.py`):
+
+| Suite | Signature | Why |
+|---|---|---|
+| `transfer` | `Line 541: expected <29>, but saw <4>` | Item 28: a second, separate AMF finds no SMF, because the box registers only its AMF (ADR 0002) |
+| `transfer-error` | `Line 553: expected <29>, but saw <4>` | Item 28 |
+| `registration` | `Line 1822: expected <41>, but saw <4>` | Item 27: the upstream issue-4174 race in `guti-test`, which T2 always loses; documented, not fixed |
+
+First run, 2026-11-11 (fork `v2.8.0-17-g76ce428c2` plus the uncommitted L1 change): 33/33, 9 min 20 s. The default
+build passed 15/15 suites, and the box build 12/15 with the three known failures. Checked to fail when the box build
+acts like the default one, when a known-failing suite shows a new assertion, and when a passing suite fails.
 
 ## L2 and L3 tests
 

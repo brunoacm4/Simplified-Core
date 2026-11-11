@@ -1,0 +1,274 @@
+Tests: with -Dbox=true, the 5GC suites start the AMF+SMF box
+
+Layer L1 of the lab tests on the box (notes/adr/0006).
+
+- tests/app/5gc-init.c, tests/app/app-init.c: with the boxes built (OGS_TEST_BOX, set by
+  tests/app/meson.build), the 5GC test apps start src/box/open5gs-amfsmfd in place of the
+  SMF and the first AMF. The box is known to the tests as amf 0, so
+  test_child_terminate_with_name() still finds it. A second AMF (-k 1) stays separate.
+- tests/common/application.c: test_child_create_from() starts a binary whose folder and
+  name differ from the NF name; test_child_create() calls it with the NF name for both.
+- configs/meson.build, configs/box-test-config.py: with the boxes built, the configs of
+  the six 5GC suites (sample, vonr, slice, transfer, transfer-error-case, 310014) are
+  generated without SCP and with box.sbi_in_process, as the product runs. With an SCP,
+  requests to the box's own SMF go through the SCP and T2 never runs. The script fails
+  the set-up if a stock config no longer has the expected form.
+- The default build does not change.
+
+Tested (lab/tests/test_l1_open5gs.py, 2026-11-11): the default build passes 15 of 15
+suites. The box build passes 12 of 15, and the other three fail with their known
+signature:
+- transfer and transfer-error: a second AMF finds no SMF (review item 28);
+- one case of registration: the upstream issue-4174 race (item 27).
+
+Commit a52e45812 on the fork's panic/v2.8.0 branch.
+
+diff --git a/configs/box-test-config.py b/configs/box-test-config.py
+new file mode 100644
+index 000000000..cb0c7a3bb
+--- /dev/null
++++ b/configs/box-test-config.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python3
++# PANIC (notes/adr/0006): the test config of a suite that starts the AMF+SMF box, as the product runs it.
++#
++# - Every NF client points at the NRF instead of the SCP, and no_scp is set: with an SCP configured, Open5GS sends
++#   requests to a known client through the SCP (lib/sbi/path.c, ogs_sbi_send_request_to_client), so the box's
++#   in-process shortcut would never run.
++# - box.sbi_in_process turns the shortcut on (technique T2, notes/adr/0004).
++#
++# Fails, and so fails the set-up, if the stock config no longer has the expected form.
++#
++# Use: box-test-config.py <stock config> <output>
++import sys
++
++SCP_CLIENT = '      scp:\n        - uri: http://127.0.0.200:7777'
++NRF_CLIENT = '      nrf:\n        - uri: http://127.0.0.10:7777'
++
++
++def main(src, dst):
++    with open(src) as f:
++        text = f.read()
++
++    if '#    no_scp: true' in text:
++        text = text.replace('#    no_scp: true', '    no_scp: true')
++    elif '\n    no_scp: true' not in text:
++        sys.exit(f'{src}: no "no_scp" line to set')
++    text = text.replace(SCP_CLIENT, NRF_CLIENT)
++
++    left = [l for l in text.splitlines() if '127.0.0.200:7777' in l and not l.lstrip().startswith('#')]
++    if left:
++        sys.exit(f'{src}: SCP clients left: {left}')
++    if '\nbox:' in text:
++        sys.exit(f'{src}: already has a box section')
++
++    text += '\n# PANIC: the box with technique T2 (notes/adr/0006)\nbox:\n  sbi_in_process: true\n'
++
++    with open(dst, 'w') as f:
++        f.write(text)
++
++
++if __name__ == '__main__':
++    main(sys.argv[1], sys.argv[2])
+diff --git a/configs/meson.build b/configs/meson.build
+index 6718af586..f491527de 100644
+--- a/configs/meson.build
++++ b/configs/meson.build
+@@ -44,11 +44,36 @@ example_conf = '''
+     transfer-error-case.yaml
+ '''.split()
+ 
++# PANIC: with the boxes built, the configs of the suites that start the AMF+SMF box are generated as the product runs
++# it, without SCP and with box.sbi_in_process (notes/adr/0006, box-test-config.py)
++box_test_conf = get_option('box') ? '''
++    sample.yaml
++    vonr.yaml
++    slice.yaml
++    transfer.yaml
++    transfer-error-case.yaml
++    310014.yaml
++'''.split() : []
++
+ foreach file : example_conf
+-    gen = configure_file(
+-            input : file + '.in',
+-            output : file,
+-            configuration : conf_data)
++    if box_test_conf.contains(file)
++        stock = configure_file(
++                input : file + '.in',
++                output : file + '.stock',
++                configuration : conf_data)
++        gen = configure_file(
++                input : stock,
++                output : file,
++                command : [python3,
++                        join_paths(meson.current_source_dir(),
++                                'box-test-config.py'),
++                        '@INPUT@', '@OUTPUT@'])
++    else
++        gen = configure_file(
++                input : file + '.in',
++                output : file,
++                configuration : conf_data)
++    endif
+ endforeach
+ 
+ subdir('open5gs')
+diff --git a/tests/app/5gc-init.c b/tests/app/5gc-init.c
+index 440ff7378..7254d812c 100644
+--- a/tests/app/5gc-init.c
++++ b/tests/app/5gc-init.c
+@@ -69,6 +69,33 @@ static void run_threads(const char *nf_name, int count,
+     argv_out[argv_out_idx] = NULL;
+ }
+ 
++#if defined(OGS_TEST_BOX)
++/*
++ * PANIC (notes/adr/0006): the AMF+SMF box runs the SMF and the first AMF.
++ * It is known to the tests as amf 0, so test_child_terminate_with_name()
++ * still finds it. Any further AMF (-k 1, ...) stays a separate AMF.
++ */
++static void run_box(const char *argv_out[], int argv_out_idx)
++{
++    static char index[OGS_MAX_NF_INSTANCES][8];
++    int i;
++
++    amf_threads[0] = test_child_create_from("amf", "box", "amfsmf", 0, argv_out);
++
++    for (i = 1; i < ogs_global_conf()->parameter.amf_count &&
++            i < OGS_MAX_NF_INSTANCES; i++) {
++        ogs_snprintf(index[i], sizeof(index[i]), "%d", i);
++        argv_out[argv_out_idx + 0] = "-k";
++        argv_out[argv_out_idx + 1] = index[i];
++        argv_out[argv_out_idx + 2] = NULL;
++
++        amf_threads[i] = test_child_create("amf", i, argv_out);
++    }
++
++    argv_out[argv_out_idx] = NULL;
++}
++#endif
++
+ int app_initialize(const char *const argv[])
+ {
+     const char *argv_out[OGS_ARG_MAX];
+@@ -99,12 +126,18 @@ int app_initialize(const char *const argv[])
+     if (ogs_global_conf()->parameter.no_upf == 0)
+         run_threads("upf", ogs_global_conf()->parameter.upf_count,
+                 argv_out, i, upf_threads);
++#if defined(OGS_TEST_BOX)
++    /* PANIC: the box runs the SMF too (notes/adr/0006) */
++    if (ogs_global_conf()->parameter.no_amf == 0)
++        run_box(argv_out, i);
++#else
+     if (ogs_global_conf()->parameter.no_smf == 0)
+         run_threads("smf", ogs_global_conf()->parameter.smf_count,
+                 argv_out, i, smf_threads);
+     if (ogs_global_conf()->parameter.no_amf == 0)
+         run_threads("amf", ogs_global_conf()->parameter.amf_count,
+                 argv_out, i, amf_threads);
++#endif
+     if (ogs_global_conf()->parameter.no_ausf == 0)
+         run_threads("ausf", ogs_global_conf()->parameter.ausf_count,
+                 argv_out, i, ausf_threads);
+diff --git a/tests/app/app-init.c b/tests/app/app-init.c
+index 0139c5c29..f96988e6f 100644
+--- a/tests/app/app-init.c
++++ b/tests/app/app-init.c
+@@ -73,15 +73,23 @@ int app_initialize(const char *const argv[])
+     if (ogs_global_conf()->parameter.no_sgwu == 0)
+         sgwu_thread = test_child_create("sgwu", 0, argv_out);
+ 
++#if !defined(OGS_TEST_BOX)  /* PANIC: the box runs the SMF (notes/adr/0006) */
+     if (ogs_global_conf()->parameter.no_smf == 0)
+         smf_thread = test_child_create("smf", 0, argv_out);
++#endif
+     if (ogs_global_conf()->parameter.no_sgwc == 0)
+         sgwc_thread = test_child_create("sgwc", 0, argv_out);
+ 
+     if (ogs_global_conf()->parameter.no_mme == 0)
+         mme_thread = test_child_create("mme", 0, argv_out);
++#if defined(OGS_TEST_BOX)
++    /* PANIC: the AMF+SMF box, known to the tests as amf 0 (notes/adr/0006) */
++    if (ogs_global_conf()->parameter.no_amf == 0)
++        amf_thread = test_child_create_from("amf", "box", "amfsmf", 0, argv_out);
++#else
+     if (ogs_global_conf()->parameter.no_amf == 0)
+         amf_thread = test_child_create("amf", 0, argv_out);
++#endif
+ 
+     if (ogs_global_conf()->parameter.no_ausf == 0)
+         ausf_thread = test_child_create("ausf", 0, argv_out);
+diff --git a/tests/app/meson.build b/tests/app/meson.build
+index 30a7e6419..9105c0a0b 100644
+--- a/tests/app/meson.build
++++ b/tests/app/meson.build
+@@ -18,6 +18,9 @@
+ 
+ libtestapp_inc = include_directories('.')
+ 
++# PANIC: with the boxes built, the 5GC test apps start the AMF+SMF box (notes/adr/0006)
++libtest_box_args = get_option('box') ? ['-DOGS_TEST_BOX'] : []
++
+ libtestepc_cc_args = '-DDEFAULT_CONFIG_FILENAME="@0@/configs/sample.yaml"'.format(open5gs_build_dir)
+ 
+ libtestepc_sources = files('''
+@@ -54,7 +57,7 @@ libtest5gc_sources = files('''
+ 
+ libtest5gc = static_library('test5gc',
+     sources : [libtest5gc_sources],
+-    c_args : libtest5gc_cc_args,
++    c_args : [libtest5gc_cc_args] + libtest_box_args,
+     include_directories : [libtestapp_inc, srcinc],
+     dependencies : libtestcommon_dep,
+     install : false)
+@@ -82,7 +85,7 @@ libtestapp_sources = files('''
+ 
+ libtestapp = static_library('testapp',
+     sources : [libtestapp_sources],
+-    c_args : libtestapp_cc_args,
++    c_args : [libtestapp_cc_args] + libtest_box_args,
+     include_directories : [libtestapp_inc, srcinc],
+     dependencies : libtestcommon_dep,
+     install : false)
+diff --git a/tests/common/application.c b/tests/common/application.c
+index 2a3d9b7c5..37203c476 100644
+--- a/tests/common/application.c
++++ b/tests/common/application.c
+@@ -124,6 +124,12 @@ static void child_main(void *data)
+ }
+ 
+ ogs_thread_t *test_child_create(const char *name, int index, const char *const argv[])
++{
++    return test_child_create_from(name, name, name, index, argv);
++}
++
++ogs_thread_t *test_child_create_from(const char *name, const char *dir,
++        const char *binary, int index, const char *const argv[])
+ {
+     ogs_thread_t *child = NULL;
+     thread_data_t thread_data;
+@@ -143,7 +149,7 @@ ogs_thread_t *test_child_create(const char *name, int index, const char *const a
+     /* buildroot/src/mme/open5gs-mmed */
+     ogs_snprintf(command, sizeof command, "%s%s%s%sd",
+             MESON_BUILD_ROOT OGS_DIR_SEPARATOR_S "src" OGS_DIR_SEPARATOR_S,
+-            name, OGS_DIR_SEPARATOR_S "open5gs-", name);
++            dir, OGS_DIR_SEPARATOR_S "open5gs-", binary);
+     commandLine[0] = command;
+ 
+     thread_data.commandLine = commandLine;
+diff --git a/tests/common/application.h b/tests/common/application.h
+index 2eb09b6df..42a4a8e95 100644
+--- a/tests/common/application.h
++++ b/tests/common/application.h
+@@ -40,6 +40,9 @@ void test_app_run(int argc, const char *const argv[],
+ void test_child_terminate(void);
+ void test_child_terminate_with_name(char *name, int index);
+ ogs_thread_t *test_child_create(const char *name, int index, const char *const argv[]);
++/* PANIC: the binary src/<dir>/open5gs-<binary>d, known to the tests by name */
++ogs_thread_t *test_child_create_from(const char *name, const char *dir,
++        const char *binary, int index, const char *const argv[]);
+ 
+ #ifdef __cplusplus
+ }

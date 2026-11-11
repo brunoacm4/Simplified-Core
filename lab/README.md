@@ -69,6 +69,7 @@ medidos no cabeçalho.
 | `0015-amf-smf-box.patch` | Binary `open5gs-amfsmfd`: AMF and SMF in one process and one thread, HTTP/2 still between them (technique T1). `src/box/` holds a generic dispatcher and a table of parts | Phase 3, first box. Measured (factory, 100 devices): CPU per procedure −13%, memory at rest −6.6 MiB. A procedure alone is faster (wake-up 1.25 → 1.13 ms), one that overlaps is slower (1.82 → 2.41 ms); mass registration + session at 100 UEs 327 → 395 ms. Restart still 14 NGAP and 10 PFCP per device. **Off by default** (`-Dbox=false`) |
 | `0016-sbi-in-process-shortcut.patch` | Technique T2: with `box.sbi_in_process: true` in the YAML, the requests between the box's parts skip HTTP/2 and sockets, and keep the SBI structures and JSON. The NF handlers do not change (`notes/adr/0004`) | Phase 3. Measured (factory, 100 devices, `notes/experiencias/2026-11-03-campanha`), `origem` / `sem-scp` → box: CPU per procedure 2.32 / 1.46 → 0.84 ms, wake-up p95 2.17 / 1.46 → 0.70 ms. **Off by default**, and separate NFs never reach it |
 | `0017-box-review-fixes.patch` | The box drops a reply whose transaction is gone, instead of handing it to the AMF; a T2 box logs at stop how many local streams were never answered; the comment on the SMF's subscription is corrected | Code review (`notes/core/revisao-codigo.md` items 13, 23, 26). A PCF reply arriving after the SMF's 10 s wait aborted the box in 2 of 2 runs; with the fix it kept running in 3 of 3 (`notes/experiencias/2026-11-05-resposta-tardia`) |
+| `0018-tests-start-the-box.patch` | With `-Dbox=true`, Open5GS's 5GC test suites start the AMF+SMF box in place of the SMF and the first AMF, with configs generated without SCP and with T2; the default build does not change | Layer L1 on the box (`notes/adr/0006`). Default build 15/15 suites; box build 12/15, the other three are the known failures of review items 27 and 28 (`lab/tests/test_l1_open5gs.py`) |
 
 ### UERANSIM (`patches/ueransim/`)
 
@@ -127,6 +128,8 @@ compose adicional (`docker compose -f docker-compose.yml -f variantes/<nome>/com
 | `sem-scp-box` | Regression arm for the box: `sem-scp` with the separate NFs built from the box's code. Must behave like `sem-scp` on the current image | Yes (patch 0014) |
 | `sem-scp-box-1nucleo` | `sem-scp-box` with the AMF and the SMF pinned to one logical CPU: separate processes that cannot run at the same time. Tests whether the box's overlap penalty comes from sharing one thread | Yes (patch 0014) |
 | `vitimas` | Não é uma variante do core: contentor extra de UEs (IMSIs a partir de …021) que o cenário "fábrica" desliga de repente para medir o tempo de deteção. Ligado com `VITIMAS=` | Não |
+| `fabrica3` | Not a core variant: three UE containers (fast sensor, actuator, slow sensor, IMSIs …001 to …003) for the factory's whole story (`scripts/historia-fabrica.sh`); the baseline's `ue` is not started. Combine with `t3512-60s` and `idle` | No (configuration only) |
+| `o0` | The Open5GS image built without optimisation (`-O0 -g`, meson's default), as in every lab measurement up to 2026-10-15; only to reproduce those. Image only, combines with any variant | No (same code, another build) |
 
 ## Medições
 
