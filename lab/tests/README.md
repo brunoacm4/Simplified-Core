@@ -10,8 +10,8 @@ Expectations come from outside the code under test: Open5GS as shipped, or a rul
 |---|---|---|
 | L0 static: patches, uncommitted code, review rules, image provenance | `lab/tests/test_l0_*.py` | 12 tests |
 | L1 Open5GS's own tests (`meson test`) | The fork | Spike passed 15/15 suites on tag and fork (`notes/experiencias/2026-11-09-testes-open5gs/`). The box is not covered yet |
-| L2 functional, on `origem`, `sem-scp` and the box | `lab/tests/test_l2_*.py` | Registration and session of 5 UEs: 16 tests, about 2.5 min |
-| L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply on `sem-scp`, box T2 and box T1: 6 tests, about 2.5 min |
+| L2 functional, on `origem`, `sem-scp` and the box | `lab/tests/test_l2_*.py` | Registration (16 tests, about 2.5 min), factory (14, about 11 min), mobility (10, about 15 min), the factory's whole story (23, about 63 min) |
+| L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (6 tests, about 2.5 min); five faults around the box (45 tests, about 11 min) |
 | L4 resources | Part of L2 and L3 | Unanswered T2 streams at stop; more to come |
 
 ## Running
@@ -23,23 +23,31 @@ check. L2 and L3 bring the lab up and down, so nothing else may use it meanwhile
 ```sh
 cd lab
 python3 -m pytest tests -m l0             # seconds
-python3 -m pytest tests -m 'l2 or l3'     # about 5 min, uses the lab
+python3 -m pytest tests -m '(l2 or l3) and not slow'   # about 5 min, uses the lab
+python3 -m pytest tests -m slow                        # about 2 h: factory, mobility, story, faults
 ```
 
 ## L2 and L3 tests
 
-| Test | Checks | Origin |
-|---|---|---|
-| `test_every_ue_registers_with_a_session` | All 5 UEs register and get a session, on each arm | Invariant |
-| `test_every_container_stays_up` | No container stopped or restarted by the end | Invariant |
-| `test_no_fatal_lines` | No `FATAL`, `should not be reached`, `Assertion` or `ogs_queue_push() failed` in any log | Invariant |
-| `test_ngap_is_what_origem_sends` | Registration and session send the gNB exactly what `origem` sends | N2 is the boundary that must not change |
-| `test_pfcp_is_what_origem_sends` | Same PFCP messages as `origem` | No patch changes PFCP in this scenario |
-| `test_box_leaves_no_local_stream_unanswered` | The box logs 0 unanswered T2 streams when it stops | Item 26 |
-| `test_the_fault_happened` | PCF packets were delayed and a late reply reached the SMF, so the test cannot pass by injecting nothing | Item 23 |
-| `test_the_smf_survives` | After the late reply, the SMF or the box is still running, started once, with no fatal line | Item 23; the separate SMF is the oracle |
+Every scenario runs on each arm and leaves the lab down. Invariants on every arm: no container stopped or restarted
+unless the scenario stops it, the process that runs the SMF started once, and no `FATAL`, `should not be reached`,
+`Assertion` or `ogs_queue_push() failed` in any log.
 
-First full run, 2026-11-09: L0 12/12, L2 16/16, L3 6/6. Counts behind L2, 5 UEs:
+| File | Scenario | Checks beyond the invariants | Origin |
+|---|---|---|---|
+| `test_l2_registration.py` | 5 UEs register and open a session | All register with a session; NGAP and PFCP equal to `origem`; 0 unanswered T2 streams at stop | N2 and N4 must not change; item 26 |
+| `test_l2_factory.py` | 10 devices sleep and wake up to send every 30 s, for 90 s | Wake-ups and sleeps happen; NGAP and PFCP per procedure equal to `origem`; 0 unanswered T2 streams | Same |
+| `test_l2_mobility.py` | 10 Xn and 10 N2 handovers (PacketRusher); paging and cell change over two gNBs | Every kind of event happens as often as in `origem`, with the same NGAP and PFCP | Same |
+| `test_l2_story.py` | The three-device factory's whole story, T3512 = 60 s (`scripts/historia-fabrica.sh`) | NGAP per phase equal to `origem`; box PFCP per phase equal to the separate NFs; PFCP differs from `origem` only where a patch removes it on purpose; 0 unanswered T2 streams | Same; patch 0005 |
+| `test_l3_late_reply.py` | PCF packets delayed past the SBI wait, so a reply arrives after its transaction is gone | The fault happened; the SMF or the box survives | Item 23 |
+| `test_l3_faults.py` | UDM paused 6 s, PCF paused 12 s, 30% loss on N4, PCF restarted, NRF stopped (`scenarios/faults.sh`) | The fault happened (evidence in the logs); the box ends with the same sessions as `sem-scp`; every session is set up | Item 23 and the review's failure paths |
+
+The story runs `baseline` instead of `sem-scp`: its T3512 variant brings an `amf.yaml` with SCP, which would replace
+`sem-scp`'s. A test that checks "the fault happened" exists so that no fault test passes because nothing was injected.
+
+### Results, 2026-11-09
+
+Registration, 5 UEs (16/16):
 
 | Arm | NGAP registration / session | SBI registration / session |
 |---|---|---|
@@ -49,6 +57,46 @@ First full run, 2026-11-09: L0 12/12, L2 16/16, L3 6/6. Counts behind L2, 5 UEs:
 
 The SBI differences are intended and not asserted: patch 0001 removes one request per UE, and the box keeps three requests
 per UE's session inside the process.
+
+Factory, 10 devices, 90 s (14/14). Every arm costs 3.0 NGAP and 2.0 PFCP per procedure:
+
+| Arm | Wake-ups / sleeps | NGAP | SBI on the bridge | PFCP |
+|---|---|---|---|---|
+| `origem` | 28 / 25 | 159 | 81 | 106 |
+| `sem-scp` | 30 / 24 | 162 | 84 | 108 |
+| box | 29 / 26 | 165 | 0 | 110 |
+
+The factory's story, NGAP / SBI / PFCP per phase, three devices (23/23, after the correction below; two runs gave the
+same counts):
+
+| Phase | `origem` | `baseline` | box |
+|---|---|---|---|
+| Switch on | 45 / 84 / 18 | 45 / 81 / 18 | 45 / 69 / 18 |
+| Normal, 7 min | 212 / 99 / 128 | 212 / 81 / 120 | 212 / 0 / 120 |
+| Incidents | 126 / 87 / 86 | 126 / 87 / 86 | 126 / 24 / 86 |
+| Return | 116 / 34 / 24 | 116 / 33 / 24 | 116 / 15 / 24 |
+
+The 8 PFCP fewer in the normal phase are patch 0005's (no deactivation of a session already inactive after each
+periodic registration). The box total, 499 / 108 / 248, is the same as the story run of
+`notes/experiencias/2026-11-09-streams-locais/`.
+
+Corrected after the first run: `test_every_container_stays_up` in the story expected every container running, but
+the baseline's `ue` is never started there and the actuator's `nr-ue` exits after its switch-off
+(`UERANSIM/src/ue.cpp:86-87`). The mobility scenarios first failed because the test ran the bash scripts with `sh`.
+
+Mobility (10/10), NGAP / SBI / PFCP per event, the same on the three arms except SBI on the bridge, which is 0 in the
+box. They match phase 2's measurements (`notes/core/fase2-mobilidade.md`):
+
+| Event | `origem` | `sem-scp` | box |
+|---|---|---|---|
+| Xn handover (10) | 2 / 1 / 2 | 2 / 1 / 2 | 2 / 0 / 2 |
+| N2 handover (10) | 7 / 3 / 2 | 7 / 3 / 2 | 7 / 0 / 2 |
+| Paging over two gNBs | 7 / 4 / 4 | 7 / 2 / 4 | 7 / 0 / 4 |
+| Serving gNB cut while connected | 5 / 2 / 2 | 5 / 2 / 2 | 5 / 0 / 2 |
+
+L3, late reply (6/6) and five faults (45/45). Each fault left its mark: registration waited about 6.1 s for the UDM, the
+AMF logged AM-policy timeouts with the PCF paused, N4 packets were dropped, the PCF started twice, and the NRF
+terminated. With every fault the box ended with the same sessions as `sem-scp`.
 
 ## L0 tests and where each comes from
 

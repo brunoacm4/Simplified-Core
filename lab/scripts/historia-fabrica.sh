@@ -167,5 +167,6 @@ done
 for d in sensor-rapido sensor-lento; do
     echo "ips_$d=$(grep -o 'TUN interface\[uesimtun[0-9]*, [0-9.]*\]' "$OUT/$NOME-logs/$d.log" | sed 's/.*, //; s/\]//' | tr '\n' ' ')" >> "$OUT/$NOME.meta"
 done
-COMPOSE_FILE=docker-compose.yml docker compose down --remove-orphans >/dev/null 2>&1
+# MANTER_LAB=1: leave the lab up, so that lab/tests can stop the core and read what it logs at stop
+[ -n "${MANTER_LAB:-}" ] || COMPOSE_FILE=docker-compose.yml docker compose down --remove-orphans >/dev/null 2>&1
 echo "historia -> $OUT/$NOME"
