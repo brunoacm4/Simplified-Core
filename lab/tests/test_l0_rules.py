@@ -9,18 +9,35 @@ from conftest import LAB, OPEN5GS, section, source
 pytestmark = pytest.mark.l0
 
 
-def test_smf_transactions_say_smf():
-    """Item 17: a transaction is tagged with self's type, which in the box is AMF. Every SMF transaction must say SMF,
-    or its responses reach the AMF's state machine."""
+def box_tables():
+    """The NF types of each box's table of parts, in order, from src/box/*.c."""
+    tables = {}
+    for path in sorted((OPEN5GS / 'src' / 'box').glob('*.c')):
+        text = path.read_text()
+        if re.search(r'box_part_t parts\[\] = \{', text):
+            block = section(text, r'box_part_t parts\[\] = \{', r'\n\};')
+            tables[path.name] = re.findall(r'\{\s*OpenAPI_nf_type_(\w+),', block)
+    return tables
+
+
+def test_transactions_of_later_parts_name_their_part():
+    """Item 17: a transaction is tagged with self's type, which in a box is the first part's. Every transaction of a
+    later part must name that part's type, or its responses reach the first part's state machine."""
+    tables = box_tables()
+    assert tables.get('amf-smf.c') == ['AMF', 'SMF'], tables
     missing = []
-    for path in sorted((OPEN5GS / 'src' / 'smf').glob('*.c')):
-        lines = path.read_text().split('\n')
-        for i, line in enumerate(lines):
-            if re.search(r'=\s*ogs_sbi_xact_add\(', line):
-                after = '\n'.join(lines[i:i + 25])
-                if 'requester_nf_type = OpenAPI_nf_type_SMF' not in after:
-                    missing.append(f'{path.name}:{i + 1}')
-    assert not missing, f'SMF transactions without requester_nf_type = SMF: {missing}'
+    for box, types in tables.items():
+        for nf in types[1:]:
+            folder = OPEN5GS / 'src' / nf.lower()
+            assert folder.is_dir(), f'{box}: no source folder for part {nf}'
+            for path in sorted(folder.glob('*.c')):
+                lines = path.read_text().split('\n')
+                for i, line in enumerate(lines):
+                    if re.search(r'=\s*ogs_sbi_xact_add\(', line):
+                        after = '\n'.join(lines[i:i + 25])
+                        if f'requester_nf_type = OpenAPI_nf_type_{nf}' not in after:
+                            missing.append(f'{box}: src/{nf.lower()}/{path.name}:{i + 1}')
+    assert not missing, f'transactions of a later part without its requester_nf_type: {missing}'
 
 
 # Reads of self's instance in the SMF, as of 2026-11-09. In the box self is the AMF, so each new read is a question:
@@ -71,7 +88,8 @@ def test_smf_routes_start_with_nsmf():
     assert not stray, f'SMF callbacks the box would hand to the AMF: {stray}'
 
 
-# Keys the SMF's parser skips because the libraries read them, and the libraries read only amf in the box (item 18)
+# Keys under smf that the box does not use, because the libraries read only amf (item 18). The box warns about the
+# first seven at start-up (box_warn_ignored_keys); the SMF's parser calls time and serving unknown keys
 IGNORED_SMF_KEYS = {'sbi', 'nrf', 'scp', 'default', 'service_name', 'discovery', 'metrics', 'time', 'serving'}
 
 
@@ -83,7 +101,7 @@ def test_box_configs_have_no_ignored_smf_keys():
         keys = set((yaml.safe_load(c.read_text()).get('smf') or {}).keys()) & IGNORED_SMF_KEYS
         if keys:
             bad[c.name] = sorted(keys)
-    assert not bad, f'keys under smf that the box ignores without a warning: {bad}'
+    assert not bad, f'keys under smf that the box ignores: {bad}'
 
 
 def test_only_the_box_marks_a_client_in_process():

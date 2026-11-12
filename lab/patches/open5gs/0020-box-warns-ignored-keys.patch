@@ -1,0 +1,99 @@
+Box: warn about keys that a later part's section cannot set
+
+Code review item 18 (notes/core/revisao-codigo.md).
+
+The SBI and metrics libraries read their keys only under the first part's section (amf in
+this box). Under smf, the SMF's own parser skips default, sbi, nrf, scp, service_name,
+discovery and metrics with no word (src/smf/context.c:1035-1048), because a separate SMF's
+libraries read them. In the box they silently did nothing: smf.sbi.server.port would start
+normally and change nothing.
+
+- src/box/box.c, src/box/box.h: box_warn_ignored_keys(section) logs one warning at start-up
+  for each of those seven keys under the given section. The AUSF, UDM and UDR parsers skip
+  six of the same, so the second box (step 5) can reuse it.
+- src/box/amf-smf.c: calls it for smf, after the libraries have parsed amf.
+
+time and serving under smf already get the SMF parser's "unknown key".
+
+Tested (2026-11-12): 0 compiler warnings. The box started with the L1 sample.yaml, which
+has sbi and metrics under smf, warns for smf.sbi and smf.metrics. Lab test L1 33/33 on
+this tree. The lab's box YAMLs set none of the keys (L0 rule).
+
+Commit 9aef8cc10 on the fork's panic/v2.8.0 branch.
+
+diff --git a/src/box/amf-smf.c b/src/box/amf-smf.c
+index 41b940d73..101c28040 100644
+--- a/src/box/amf-smf.c
++++ b/src/box/amf-smf.c
+@@ -115,6 +115,8 @@ int app_initialize(const char *const argv[])
+     rv = ogs_metrics_context_parse_config("amf");
+     if (rv != OGS_OK) return rv;
+ 
++    box_warn_ignored_keys("smf");
++
+     /* Before its config: smf.info goes to this instance, not to self */
+     smf_part_instance_add();
+ 
+diff --git a/src/box/box.c b/src/box/box.c
+index 9183adfc1..8bf1aa219 100644
+--- a/src/box/box.c
++++ b/src/box/box.c
+@@ -132,6 +132,44 @@ done:
+         ogs_fsm_fini(&fsms[i], 0);
+ }
+ 
++/*
++ * The libraries (SBI, metrics) read their keys only under the first part's
++ * section. Under a later part's, the NF's own parser skips them without a word
++ * (e.g. src/smf/context.c:1035-1048), so they would silently do nothing
++ * (notes/core/revisao-codigo.md item 18).
++ */
++void box_warn_ignored_keys(const char *section)
++{
++    static const char *const library_keys[] = {
++        "default", "sbi", "nrf", "scp", "service_name", "discovery", "metrics",
++    };
++    yaml_document_t *document = ogs_app()->document;
++    ogs_yaml_iter_t root_iter, section_iter;
++    size_t i;
++
++    ogs_assert(section);
++    ogs_assert(document);
++
++    ogs_yaml_iter_init(&root_iter, document);
++    while (ogs_yaml_iter_next(&root_iter)) {
++        const char *root_key = ogs_yaml_iter_key(&root_iter);
++        ogs_assert(root_key);
++        if (strcmp(root_key, section))
++            continue;
++
++        ogs_yaml_iter_recurse(&root_iter, &section_iter);
++        while (ogs_yaml_iter_next(&section_iter)) {
++            const char *key = ogs_yaml_iter_key(&section_iter);
++            ogs_assert(key);
++            for (i = 0; i < OGS_ARRAY_SIZE(library_keys); i++) {
++                if (!strcmp(key, library_keys[i]))
++                    ogs_warn("`%s.%s` is ignored in a box: set it under the "
++                            "first part's section", section, key);
++            }
++        }
++    }
++}
++
+ int box_start(const box_part_t *table, int num)
+ {
+     int i;
+diff --git a/src/box/box.h b/src/box/box.h
+index e3bebeaea..2f2af08aa 100644
+--- a/src/box/box.h
++++ b/src/box/box.h
+@@ -31,6 +31,9 @@ typedef struct box_part_s {
+ int box_start(const box_part_t *parts, int num_of_parts);
+ void box_stop(void);
+ 
++/* Warns about the keys under section that only the first part's section sets */
++void box_warn_ignored_keys(const char *section);
++
+ #ifdef __cplusplus
+ }
+ #endif
