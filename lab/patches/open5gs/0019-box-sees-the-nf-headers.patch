@@ -1,0 +1,611 @@
+Box: include the AMF's and SMF's own headers instead of only part.h
+
+Code review items 2, 11, 12, 14 and 19 (notes/core/revisao-codigo.md).
+
+- src/box/amf-smf.c: includes each NF's context.h, persistence.h and part.h (and the SMF's
+  pdu-info.h). Both NFs define the three UDM_SDM_* macros, so the box undefines them after
+  each NF, and it includes box.h last for its log domain. It calls the real functions (metrics, context init and
+  final, persistence restore and stop, the /pdu-info endpoint).
+- src/amf/part.h, src/smf/part.h: keep only the steps that do more than one call or that
+  only a box needs: 4 for the AMF, 7 for the SMF. 22 one-line wrappers are gone, 11 per NF,
+  and amf_initialize(), amf_terminate(), smf_initialize() and smf_terminate() call the real
+  functions again.
+- src/box/box.h, src/box/box.c: each entry of the table of parts holds the NF's own event
+  constants and the initial and final states of its state machine; box.c owns the state
+  machines (init, dispatch, fini).
+- The event ranges are checked at compile time (OGS_STATIC_ASSERT, with int casts because
+  -Werror=enum-compare rejects a comparison across two enums) and still at start-up.
+- src/box/meson.build: ../smf on the include path, for the generated smf-config.h.
+
+Lines differing from v2.8.0: src/amf/init.c 105 -> 58, src/smf/init.c 185 -> 140.
+
+Tested (2026-11-11, image built from this tree): the box build has 0 warnings; with the SMF
+range moved inside the AMF's, the build stops at the check. Lab tests: L1 33/33, L2
+registration 16/16, factory 14/14, mobility 10/10, story 23/23, L3 late reply 6/6, faults
+45/45.
+
+Commit 6aa59a15d on the fork's panic/v2.8.0 branch.
+
+diff --git a/src/amf/init.c b/src/amf/init.c
+index 12bf70720..2a5ada539 100644
+--- a/src/amf/init.c
++++ b/src/amf/init.c
+@@ -59,7 +59,7 @@ int amf_initialize(void)
+     if (rv != OGS_OK) return rv;
+ 
+     /* PANIC: contexto persistente (fase 1b) no MongoDB de db_uri */
+-    if (amf_part_uses_db()) {
++    if (amf_self()->persistence.enabled) {
+         if (!ogs_app()->db_uri) {
+             ogs_error("amf.persistence.enabled needs db_uri");
+             return OGS_ERROR;
+@@ -84,21 +84,6 @@ int amf_initialize(void)
+     return OGS_OK;
+ }
+ 
+-void amf_part_metrics_init(void)
+-{
+-    amf_metrics_specs_init();
+-}
+-
+-void amf_part_metrics_final(void)
+-{
+-    amf_metrics_specs_final();
+-}
+-
+-void amf_part_context_init(void)
+-{
+-    amf_context_init();
+-}
+-
+ int amf_part_config(void)
+ {
+     int rv;
+@@ -109,11 +94,6 @@ int amf_part_config(void)
+     return amf_context_nf_info();
+ }
+ 
+-bool amf_part_uses_db(void)
+-{
+-    return amf_self()->persistence.enabled;
+-}
+-
+ int amf_part_restore(void)
+ {
+     /* dumpers /gnb-info /ue-info */
+@@ -135,51 +115,12 @@ int amf_part_open(void)
+     return ngap_open();
+ }
+ 
+-void amf_part_stop(void)
+-{
+-    /* PANIC: contexto persistente. O encerramento remove os contextos da RAM,
+-     * mas não os desregista: não mexer na base de dados daqui em diante */
+-    amf_persistence_stop();
+-}
+-
+ void amf_part_close(void)
+ {
+     ngap_close();
+     amf_sbi_close();
+ }
+ 
+-void amf_part_final(void)
+-{
+-    amf_context_final();
+-}
+-
+-int amf_part_event_base(void)
+-{
+-    return AMF_EVENT_BASE;
+-}
+-
+-int amf_part_event_top(void)
+-{
+-    return MAX_NUM_OF_AMF_EVENT;
+-}
+-
+-static ogs_fsm_t part_sm;
+-
+-void amf_part_fsm_init(void)
+-{
+-    ogs_fsm_init(&part_sm, amf_state_initial, amf_state_final, 0);
+-}
+-
+-void amf_part_fsm_fini(void)
+-{
+-    ogs_fsm_fini(&part_sm, 0);
+-}
+-
+-void amf_part_dispatch(void *e)
+-{
+-    ogs_fsm_dispatch(&part_sm, e);
+-}
+-
+ static ogs_timer_t *t_termination_holding = NULL;
+ 
+ static void event_termination(void)
+@@ -208,7 +149,9 @@ void amf_terminate(void)
+ {
+     if (!initialized) return;
+ 
+-    amf_part_stop();
++    /* PANIC: persistent context. Shutdown removes the contexts from RAM but
++     * does not deregister them: leave the database alone from here on */
++    amf_persistence_stop();
+ 
+     /* Daemon terminating */
+     event_termination();
+@@ -219,10 +162,10 @@ void amf_terminate(void)
+ 
+     ogs_metrics_context_close(ogs_metrics_self());
+ 
+-    if (amf_part_uses_db())
++    if (amf_self()->persistence.enabled)
+         ogs_dbi_final();
+ 
+-    amf_part_final();
++    amf_context_final();
+     ogs_sbi_context_final();
+ 
+     amf_metrics_final();
+diff --git a/src/amf/part.h b/src/amf/part.h
+index 603357674..f5dd815de 100644
+--- a/src/amf/part.h
++++ b/src/amf/part.h
+@@ -1,7 +1,8 @@
+ /*
+- * PANIC: the steps of amf_initialize() and amf_terminate(), so that a box
+- * (src/box) can run the AMF next to other NFs in one process. A box sees only
+- * this header, because each NF has its own context.h and event.h.
++ * PANIC: the steps of amf_initialize() and amf_terminate() that do more than
++ * one call, so that a box (src/box) can run the AMF next to other NFs in one
++ * process. A box also includes the AMF's own headers for everything else
++ * (notes/core/revisao-codigo.md item 12).
+  */
+ 
+ #ifndef AMF_PART_H
+@@ -13,22 +14,10 @@
+ extern "C" {
+ #endif
+ 
+-void amf_part_metrics_init(void);
+-void amf_part_metrics_final(void);
+-void amf_part_context_init(void);
+ int amf_part_config(void);
+-bool amf_part_uses_db(void);
+ int amf_part_restore(void);
+ int amf_part_open(void);
+-void amf_part_stop(void);
+ void amf_part_close(void);
+-void amf_part_final(void);
+-
+-int amf_part_event_base(void);
+-int amf_part_event_top(void);
+-void amf_part_fsm_init(void);
+-void amf_part_fsm_fini(void);
+-void amf_part_dispatch(void *e);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/box/amf-smf.c b/src/box/amf-smf.c
+index 4304dff54..41b940d73 100644
+--- a/src/box/amf-smf.c
++++ b/src/box/amf-smf.c
+@@ -13,21 +13,47 @@
+ #include "ogs-dbi.h"
+ #include "ogs-metrics.h"
+ 
+-#include "box.h"
++/*
++ * The AMF's and the SMF's own headers. They clash only in the three UDM_SDM_*
++ * macros, which the box does not use (notes/core/revisao-codigo.md item 12).
++ */
++#include "../amf/context.h"
++#include "../amf/persistence.h"
+ #include "../amf/part.h"
++#undef UDM_SDM_SUBSCRIBED
++#undef UDM_SDM_CLEAR
++#undef UDM_SDM_STORE
++#include "../smf/context.h"
++#include "../smf/persistence.h"
++#include "../smf/pdu-info.h"
+ #include "../smf/part.h"
++#undef UDM_SDM_SUBSCRIBED
++#undef UDM_SDM_CLEAR
++#undef UDM_SDM_STORE
++
++/* Last: each NF's context.h sets OGS_LOG_DOMAIN to its own, box.h to the box's */
++#include "box.h"
++
++/*
++ * The private event ranges must not overlap; box_start() checks it again. The
++ * casts: they are members of two enums, which -Werror=enum-compare rejects.
++ */
++OGS_STATIC_ASSERT((int)MAX_NUM_OF_AMF_EVENT <= (int)SMF_EVT_BASE);
+ 
+ static const box_part_t parts[] = {
+-    { OpenAPI_nf_type_AMF, NULL,
+-      amf_part_event_base, amf_part_event_top,
+-      amf_part_fsm_init, amf_part_fsm_fini, amf_part_dispatch },
+-    { OpenAPI_nf_type_SMF, "/nsmf-",
+-      smf_part_event_base, smf_part_event_top,
+-      smf_part_fsm_init, smf_part_fsm_fini, smf_part_dispatch },
++    { OpenAPI_nf_type_AMF, NULL, AMF_EVENT_BASE, MAX_NUM_OF_AMF_EVENT,
++      amf_state_initial, amf_state_final },
++    { OpenAPI_nf_type_SMF, "/nsmf-", SMF_EVT_BASE, SMF_EVT_TOP,
++      smf_state_initial, smf_state_final },
+ };
+ 
+ static int initialized = 0;
+ 
++static bool uses_db(void)
++{
++    return amf_self()->persistence.enabled || smf_self()->persistence.enabled;
++}
++
+ /* box.sbi_in_process: technique T2 instead of T1 (notes/adr/0004) */
+ static bool sbi_in_process(void)
+ {
+@@ -70,12 +96,12 @@ int app_initialize(const char *const argv[])
+     if (rv != OGS_OK) return rv;
+ 
+     ogs_metrics_context_init();
+-    amf_part_metrics_init();
+-    smf_part_metrics_init();
++    amf_metrics_specs_init();
++    smf_metrics_specs_init();
+ 
+     ogs_sbi_context_init(OpenAPI_nf_type_AMF);
+ 
+-    amf_part_context_init();
++    amf_context_init();
+     rv = smf_part_context_init();
+     if (rv != OGS_OK) return rv;
+ 
+@@ -98,7 +124,7 @@ int app_initialize(const char *const argv[])
+     rv = smf_part_config();
+     if (rv != OGS_OK) return rv;
+ 
+-    if (amf_part_uses_db() || smf_part_uses_db()) {
++    if (uses_db()) {
+         if (!ogs_app()->db_uri) {
+             ogs_error("persistence.enabled needs db_uri");
+             return OGS_ERROR;
+@@ -112,10 +138,13 @@ int app_initialize(const char *const argv[])
+     rv = amf_part_restore();
+     if (rv != OGS_OK) return rv;
+ 
+-    rv = smf_part_restore();
++    /* PANIC: persistent context. The SMF part's sessions, before the PFCP
++     * association (their N4 sessions are re-created when it comes up) */
++    rv = smf_persistence_restore();
+     if (rv != OGS_OK) return rv;
+ 
+-    smf_part_register_eps();
++    /* dumper /pdu-info */
++    ogs_metrics_register_custom_ep(smf_dump_pdu_info, "/pdu-info");
+ 
+     rv = smf_part_open();
+     if (rv != OGS_OK) return rv;
+@@ -151,8 +180,9 @@ void app_terminate(void)
+ {
+     if (!initialized) return;
+ 
+-    amf_part_stop();
+-    smf_part_stop();
++    /* PANIC: persistent context. Leave the database alone from here on */
++    amf_persistence_stop();
++    smf_persistence_stop();
+ 
+     box_stop();
+ 
+@@ -161,15 +191,15 @@ void app_terminate(void)
+ 
+     ogs_metrics_context_close(ogs_metrics_self());
+ 
+-    if (amf_part_uses_db() || smf_part_uses_db())
++    if (uses_db())
+         ogs_dbi_final();
+ 
+-    amf_part_final();
++    amf_context_final();
+     smf_part_final();
+     ogs_sbi_context_final();
+ 
+-    smf_part_metrics_final();
+-    amf_part_metrics_final();
++    smf_metrics_specs_final();
++    amf_metrics_specs_final();
+     ogs_metrics_context_final();
+ 
+     ogs_sctp_final();
+diff --git a/src/box/box.c b/src/box/box.c
+index 185cb6b01..9183adfc1 100644
+--- a/src/box/box.c
++++ b/src/box/box.c
+@@ -16,6 +16,7 @@ int __box_log_domain;
+ 
+ static const box_part_t *parts;
+ static int num_of_parts;
++static ogs_fsm_t *fsms;         /* one state machine per part, same order */
+ 
+ static ogs_thread_t *thread;
+ static ogs_timer_t *t_termination_holding;
+@@ -76,7 +77,7 @@ static const box_part_t *part_of_event(ogs_event_t *e)
+ 
+     default:
+         for (i = 0; i < num_of_parts; i++) {
+-            if (e->id > parts[i].event_base() && e->id < parts[i].event_top())
++            if (e->id > parts[i].event_base && e->id < parts[i].event_top)
+                 return &parts[i];
+         }
+     }
+@@ -91,7 +92,7 @@ static void box_main(void *data)
+     int i, rv;
+ 
+     for (i = 0; i < num_of_parts; i++)
+-        parts[i].fsm_init();
++        ogs_fsm_init(&fsms[i], parts[i].state_initial, parts[i].state_final, 0);
+ 
+     for ( ;; ) {
+         ogs_pollset_poll(ogs_app()->pollset,
+@@ -116,7 +117,7 @@ static void box_main(void *data)
+             ogs_assert(e);
+             part = part_of_event(e);
+             if (part)
+-                part->dispatch(e);
++                ogs_fsm_dispatch(&fsms[part - parts], e);
+             else if (e->id == OGS_EVENT_SBI_CLIENT)
+                 ogs_sbi_response_free(e->sbi.response);
+             ogs_event_free(e);
+@@ -128,7 +129,7 @@ static void box_main(void *data)
+ done:
+ 
+     for (i = num_of_parts - 1; i >= 0; i--)
+-        parts[i].fsm_fini();
++        ogs_fsm_fini(&fsms[i], 0);
+ }
+ 
+ int box_start(const box_part_t *table, int num)
+@@ -143,7 +144,10 @@ int box_start(const box_part_t *table, int num)
+ 
+     /* The ranges are the only thing that tells private events apart */
+     for (i = 1; i < num_of_parts; i++)
+-        ogs_assert(parts[i - 1].event_top() <= parts[i].event_base());
++        ogs_assert(parts[i - 1].event_top <= parts[i].event_base);
++
++    fsms = ogs_calloc(num_of_parts, sizeof(*fsms));
++    ogs_assert(fsms);
+ 
+     thread = ogs_thread_create(box_main, NULL);
+     if (!thread) return OGS_ERROR;
+@@ -173,4 +177,7 @@ void box_stop(void)
+ 
+     ogs_thread_destroy(thread);
+     ogs_timer_delete(t_termination_holding);
++
++    ogs_free(fsms);
++    fsms = NULL;
+ }
+diff --git a/src/box/box.h b/src/box/box.h
+index 13e3f733a..e3bebeaea 100644
+--- a/src/box/box.h
++++ b/src/box/box.h
+@@ -22,11 +22,10 @@ extern int __box_log_domain;
+ typedef struct box_part_s {
+     OpenAPI_nf_type_e nf_type;  /* requester type of its SBI transactions */
+     const char *uri_prefix;     /* SBI requests with this path prefix are its */
+-    int (*event_base)(void);    /* its private events: base < id < top */
+-    int (*event_top)(void);
+-    void (*fsm_init)(void);
+-    void (*fsm_fini)(void);
+-    void (*dispatch)(void *e);
++    int event_base;             /* its private events: base < id < top */
++    int event_top;
++    void *state_initial;        /* its state machine, as for ogs_fsm_init() */
++    void *state_final;
+ } box_part_t;
+ 
+ int box_start(const box_part_t *parts, int num_of_parts);
+diff --git a/src/box/meson.build b/src/box/meson.build
+index d5bacc9dc..ea2a14862 100644
+--- a/src/box/meson.build
++++ b/src/box/meson.build
+@@ -11,7 +11,8 @@ amfsmf_sources = files('''
+ executable('open5gs-amfsmfd',
+     sources : amfsmf_sources,
+     c_args : '-DDEFAULT_CONFIG_FILENAME="@0@/amfsmf.yaml"'.format(open5gs_sysconfdir),
+-    include_directories : srcinc,
++    # ../smf for the generated smf-config.h, which the SMF's context.h includes
++    include_directories : [srcinc, include_directories('../smf')],
+     dependencies : [libamf_dep, libsmf_dep],
+     install_rpath : libdir,
+     install : true)
+diff --git a/src/smf/init.c b/src/smf/init.c
+index 9ba19f5b4..925792bfc 100644
+--- a/src/smf/init.c
++++ b/src/smf/init.c
+@@ -63,7 +63,7 @@ int smf_initialize(void)
+     if (rv != OGS_OK) return rv;
+ 
+     /* PANIC: persistent context (phase 1b) in the MongoDB of db_uri */
+-    if (smf_part_uses_db()) {
++    if (smf_self()->persistence.enabled) {
+         if (!ogs_app()->db_uri) {
+             ogs_error("smf.persistence.enabled needs db_uri");
+             return OGS_ERROR;
+@@ -74,7 +74,9 @@ int smf_initialize(void)
+ 
+     ogs_metrics_context_open(ogs_metrics_self());
+ 
+-    rv = smf_part_restore();
++    /* PANIC: persistent context. Rebuild the sessions before the PFCP
++     * association (their N4 sessions are re-created when it comes up) */
++    rv = smf_persistence_restore();
+     if (rv != OGS_OK) return rv;
+ 
+     rv = smf_part_open();
+@@ -86,23 +88,14 @@ int smf_initialize(void)
+     thread = ogs_thread_create(smf_main, NULL);
+     if (!thread) return OGS_ERROR;
+ 
+-    smf_part_register_eps();
++    /* dumper /pdu-info */
++    ogs_metrics_register_custom_ep(smf_dump_pdu_info, "/pdu-info");
+ 
+     initialized = 1;
+ 
+     return OGS_OK;
+ }
+ 
+-void smf_part_metrics_init(void)
+-{
+-    smf_metrics_specs_init();
+-}
+-
+-void smf_part_metrics_final(void)
+-{
+-    smf_metrics_specs_final();
+-}
+-
+ int smf_part_context_init(void)
+ {
+     int rv;
+@@ -160,24 +153,6 @@ int smf_part_config(void)
+     return ogs_pfcp_ue_pool_generate();
+ }
+ 
+-bool smf_part_uses_db(void)
+-{
+-    return smf_self()->persistence.enabled;
+-}
+-
+-int smf_part_restore(void)
+-{
+-    /* PANIC: persistent context. Rebuild the sessions before the PFCP
+-     * association (their N4 sessions are re-created when it comes up) */
+-    return smf_persistence_restore();
+-}
+-
+-void smf_part_register_eps(void)
+-{
+-    /* dumper /pdu-info */
+-    ogs_metrics_register_custom_ep(smf_dump_pdu_info, "/pdu-info");
+-}
+-
+ int smf_part_open(void)
+ {
+     int rv;
+@@ -210,13 +185,6 @@ void smf_part_subscribe(void)
+     subscription_spec->requester_nf_type = OpenAPI_nf_type_SMF;
+ }
+ 
+-void smf_part_stop(void)
+-{
+-    /* PANIC: persistent context. Shutdown removes the sessions from RAM but
+-     * does not release them: leave the database alone from here on */
+-    smf_persistence_stop();
+-}
+-
+ void smf_part_close(void)
+ {
+     smf_gtp_close();
+@@ -236,33 +204,6 @@ void smf_part_final(void)
+     ogs_gtp_xact_final();
+ }
+ 
+-int smf_part_event_base(void)
+-{
+-    return SMF_EVT_BASE;
+-}
+-
+-int smf_part_event_top(void)
+-{
+-    return SMF_EVT_TOP;
+-}
+-
+-static ogs_fsm_t part_sm;
+-
+-void smf_part_fsm_init(void)
+-{
+-    ogs_fsm_init(&part_sm, smf_state_initial, smf_state_final, 0);
+-}
+-
+-void smf_part_fsm_fini(void)
+-{
+-    ogs_fsm_fini(&part_sm, 0);
+-}
+-
+-void smf_part_dispatch(void *e)
+-{
+-    ogs_fsm_dispatch(&part_sm, e);
+-}
+-
+ static ogs_timer_t *t_termination_holding = NULL;
+ 
+ static void event_termination(void)
+@@ -291,7 +232,9 @@ void smf_terminate(void)
+ {
+     if (!initialized) return;
+ 
+-    smf_part_stop();
++    /* PANIC: persistent context. Shutdown removes the sessions from RAM but
++     * does not release them: leave the database alone from here on */
++    smf_persistence_stop();
+ 
+     /* Daemon terminating */
+     event_termination();
+@@ -303,7 +246,7 @@ void smf_terminate(void)
+ 
+     ogs_metrics_context_close(ogs_metrics_self());
+ 
+-    if (smf_part_uses_db())
++    if (smf_self()->persistence.enabled)
+         ogs_dbi_final();
+ 
+     smf_part_final();
+diff --git a/src/smf/part.h b/src/smf/part.h
+index 238e0a067..6b950dcae 100644
+--- a/src/smf/part.h
++++ b/src/smf/part.h
+@@ -1,7 +1,9 @@
+ /*
+- * PANIC: the steps of smf_initialize() and smf_terminate(), so that a box
+- * (src/box) can run the SMF next to other NFs in one process. A box sees only
+- * this header, because each NF has its own context.h and event.h.
++ * PANIC: the steps of smf_initialize() and smf_terminate() that do more than
++ * one call, and the two things only a box does (the local SMF instance and
++ * its subscription), so that a box (src/box) can run the SMF next to other
++ * NFs in one process. A box also includes the SMF's own headers for
++ * everything else (notes/core/revisao-codigo.md item 12).
+  */
+ 
+ #ifndef SMF_PART_H
+@@ -13,26 +15,14 @@
+ extern "C" {
+ #endif
+ 
+-void smf_part_metrics_init(void);
+-void smf_part_metrics_final(void);
+ int smf_part_context_init(void);
+ void smf_part_instance_add(void);
+ int smf_part_config(void);
+-bool smf_part_uses_db(void);
+-int smf_part_restore(void);
+-void smf_part_register_eps(void);
+ int smf_part_open(void);
+ void smf_part_subscribe(void);
+-void smf_part_stop(void);
+ void smf_part_close(void);
+ void smf_part_final(void);
+ 
+-int smf_part_event_base(void);
+-int smf_part_event_top(void);
+-void smf_part_fsm_init(void);
+-void smf_part_fsm_fini(void);
+-void smf_part_dispatch(void *e);
+-
+ #ifdef __cplusplus
+ }
+ #endif
