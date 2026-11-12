@@ -70,7 +70,7 @@ unless the scenario stops it, the process that runs the SMF started once, and no
 | `test_l2_mobility.py` | 10 Xn and 10 N2 handovers (PacketRusher); paging and cell change over two gNBs | Every kind of event happens as often as in `origem`, with the same NGAP and PFCP | Same |
 | `test_l2_story.py` | The three-device factory's whole story, T3512 = 60 s (`scripts/historia-fabrica.sh`) | NGAP per phase equal to `origem`; box PFCP per phase equal to the separate NFs; PFCP differs from `origem` only where a patch removes it on purpose; 0 unanswered T2 streams | Same; patch 0005 |
 | `test_l3_late_reply.py` | PCF packets delayed past the SBI wait, so a reply arrives after its transaction is gone | The fault happened; the SMF or the box survives | Item 23 |
-| `test_l3_faults.py` | UDM paused 6 s, PCF paused 12 s, 30% loss on N4, PCF restarted, NRF stopped (`scenarios/faults.sh`) | The fault happened (evidence in the logs); the box ends with the same sessions as `sem-scp`; every session is set up | Item 23 and the review's failure paths |
+| `test_l3_faults.py` | UDM paused 6 s, PCF paused 12 s, one in three of the UPF's N4 packets lost (deterministic), PCF restarted, NRF stopped (`scenarios/faults.sh`) | The fault happened (evidence in the logs); the box ends with the same sessions as `sem-scp`; every session is set up | Item 23 and the review's failure paths |
 
 The story runs `baseline` instead of `sem-scp`: its T3512 variant brings an `amf.yaml` with SCP, which would replace
 `sem-scp`'s. A test that checks "the fault happened" exists so that no fault test passes because nothing was injected.

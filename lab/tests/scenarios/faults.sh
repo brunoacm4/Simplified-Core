@@ -3,7 +3,8 @@
 #
 #   pause-udm    the UDM is paused for 6 s as the UEs start: registration waits, under the 10 s client wait
 #   pause-pcf    the PCF is paused for 12 s as the UEs start: the SMF's request times out, the UEs retry
-#   loss-n4      30% of the UPF's N4 packets are lost while the UEs start: PFCP retransmits
+#   loss-n4      every third IP packet the UPF sends on N4 is lost while the UEs start: PFCP retransmits. Not netem's
+#                random loss: with 5 to 8 packets per run, 30% at random loses none in 6% to 17% of the arms
 #   restart-pcf  the PCF restarts with a new identity; then a UE asks for a second session
 #   nrf-down     the NRF stops; then a UE asks for a second session
 #
@@ -52,10 +53,11 @@ pause-pcf)
     wait_sessions "$expected" 120 ;;
 loss-n4)
     dev=$(in_netns upf ip -o -4 addr show | awk '/10\.100\.4\./ {print $2}')
-    in_netns upf tc qdisc add dev "$dev" root netem loss 30%
+    in_netns upf tc qdisc add dev "$dev" clsact
+    in_netns upf tc filter add dev "$dev" egress protocol ip matchall action gact ok random determ drop 3
     docker compose up -d ue >/dev/null 2>&1
     wait_sessions "$expected" 120
-    in_netns upf tc -s qdisc show dev "$dev" > "$OUT/tc.txt" 2>&1 ;;
+    in_netns upf tc -s filter show dev "$dev" egress > "$OUT/tc.txt" 2>&1 ;;
 restart-pcf)
     docker compose up -d ue >/dev/null 2>&1
     wait_sessions "$N" 90
