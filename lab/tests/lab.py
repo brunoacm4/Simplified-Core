@@ -11,8 +11,10 @@ from conftest import LAB
 
 OUT = LAB / 'tests' / 'out' / datetime.now().strftime('%Y-%m-%d-%H%M%S')
 
-# The three arms of every box measurement: Open5GS as shipped, separate NFs with our patches, and the box with T2
-ARMS = ['origem', 'sem-scp', 'box']
+# The arms of every box measurement: Open5GS as shipped, separate NFs with our patches, the box with T2, and the box
+# with T2 and no NRF (notes/adr/0007), an extra arm until it passes everything (notes/adr/0008)
+ARMS = ['origem', 'sem-scp', 'box', 'box-sem-nrf']
+BOX_ARMS = [a for a in ARMS if a.startswith('box')]
 
 # How each arm is built. The factory story brings an amf.yaml with SCP, which would replace sem-scp's, so there the
 # separate-NF arm is baseline (with SCP and our patches), and the box uses its T3512 = 60 s config.
@@ -22,6 +24,9 @@ VARIANTS = {
     'box': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2'},
     'baseline': {'VARIANTE': 'baseline'},
     'box-t3512': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2'},
+    'box-sem-nrf': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2-sem-nrf', 'VARIANTE_EXTRA': 'variantes/sem-nrf/compose.yml'},
+    'box-t3512-sem-nrf': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2-sem-nrf',
+                          'VARIANTE_EXTRA': 'variantes/sem-nrf/compose.yml'},
 }
 
 # Lines that must never appear in a core log
@@ -30,7 +35,10 @@ BAD_LINES = re.compile(r'FATAL|should not be reached|ogs_queue_push\(\) failed|A
 
 def compose_file(arm):
     v = VARIANTS[arm]['VARIANTE']
-    return 'docker-compose.yml' if v == 'baseline' else f'docker-compose.yml:variantes/{v}/compose.yml'
+    if v == 'baseline':
+        return 'docker-compose.yml'
+    extra = VARIANTS[arm].get('VARIANTE_EXTRA')
+    return f'docker-compose.yml:variantes/{v}/compose.yml' + (f':{extra}' if extra else '')
 
 
 def env(arm, **extra):
@@ -108,7 +116,7 @@ def factory(arm, n_ues, duration):
     out.mkdir(parents=True, exist_ok=True)
     sh(['sh', 'scripts/cenario-fabrica.sh', str(out), arm], arm, N_UES=n_ues, PERIODO=30, DURACAO=duration)
     result = {'states': states(arm), 'streams': None}
-    if arm == 'box':
+    if arm.startswith('box'):
         result['streams'] = unanswered_local_streams(arm)
     down()
     sh(['python3', 'scripts/analisar-fabrica.py', str(out / f'{arm}.pcapng')], check=True)
@@ -120,7 +128,7 @@ def factory(arm, n_ues, duration):
 def fault(arm, name, n_ues):
     """One L3 fault (tests/scenarios/faults.sh). Leaves the lab down. Returns the scenario's result as a dict."""
     out = OUT / 'falhas' / name / arm
-    service = 'amf' if arm == 'box' else 'smf'
+    service = 'amf' if arm.startswith('box') else 'smf'
     sh(['bash', 'tests/scenarios/faults.sh', str(out), name, service], arm, N_UES=n_ues)
     result = dict(l.split('=', 1) for l in (out / 'result').read_text().splitlines() if '=' in l)
     result['bad'] = bad_lines(out)
@@ -183,7 +191,7 @@ def registration(arm, n_ues):
     out.mkdir(parents=True, exist_ok=True)
     sh(['sh', 'scripts/capturar-registo.sh', str(out), arm], arm, N_UES=n_ues)
     result = {'states': states(arm), 'streams': None}
-    if arm == 'box':
+    if arm.startswith('box'):
         result['streams'] = unanswered_local_streams(arm)
     down()
     sh(['python3', 'scripts/analisar.py', str(out / f'{arm}.pcapng')], check=True)

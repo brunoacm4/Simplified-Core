@@ -114,6 +114,34 @@ def test_only_the_box_marks_a_client_in_process():
     assert setters == ['src/box/amf-smf.c'], f'files that set in_process = true: {setters}'
 
 
+def registered_services(nf):
+    """{service: (version, full version)} that an NF registers in its *_sbi_open() (src/<nf>/sbi-path.c)."""
+    text = source(f'src/{nf}/sbi-path.c')
+    services = {}
+    for m in re.finditer(r'ogs_sbi_nf_service_build_default\(\s*nf_instance,\s*OpenAPI_service_name_(\w+)\);'
+                         r'(.*?)(?=ogs_sbi_nf_service_build_default|\Z)', text, re.S):
+        versions = re.findall(r'ogs_sbi_nf_service_add_version\(\s*service,\s*(OGS_SBI_API_V\d+),\s*'
+                              r'(OGS_SBI_API_V[\d_]+)', m.group(2))
+        assert len(versions) == 1, f'src/{nf}/sbi-path.c: {m.group(1)} has {len(versions)} versions'
+        services[m.group(1)] = versions[0]
+    return services
+
+
+def test_static_peer_table_is_what_each_nf_registers():
+    """ADR 0008: a static peer gets the services and versions of lib/sbi/peers.c's table, which must be what Open5GS's
+    own NF of that type registers, or a request finds no client."""
+    block = section(source('lib/sbi/peers.c'), r'peer_types\[\] = \{', r'\n\};')
+    table = {}
+    for chunk in block.split('OpenAPI_nf_type_')[1:]:
+        nf = re.match(r'(\w+)', chunk).group(1)
+        table[nf] = {s: (v, f) for s, v, f in re.findall(
+            r'OpenAPI_service_name_(\w+),\s*(OGS_SBI_API_V\d+),\s*(OGS_SBI_API_V[\d_]+)', chunk)}
+    assert set(table) == {'AMF', 'SMF', 'AUSF', 'UDM', 'UDR', 'PCF', 'NSSF', 'BSF'}, sorted(table)
+    wrong = {nf: (services, registered_services(nf.lower())) for nf, services in table.items()
+             if services != registered_services(nf.lower())}
+    assert not wrong, f'table entries that differ from src/<nf>/sbi-path.c (table, NF): {wrong}'
+
+
 def test_first_part_is_self():
     """Item 24: the first part gets NRF management and whatever has no owner. It must be the NF type that self has."""
     box = source('src/box/amf-smf.c')

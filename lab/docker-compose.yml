@@ -62,6 +62,15 @@ services:
     command: open5gs-amfd -c /etc/open5gs/amf.yaml
     volumes: [ ./config/open5gs/amf.yaml:/etc/open5gs/amf.yaml:ro ]
     depends_on: [ scp ]
+    # Healthy once NGAP listens (SCTP port 38412, LPORT is the 6th column of /proc/net/sctp/eps), so that the gNB
+    # starts after it. The gNB tries once and, without amfReconnect, never again: on 2026-11-12 it was 22 ms early
+    # against the box and the run had no sessions. Once healthy, Docker checks again only every interval, which is
+    # long so that no check runs in the AMF's cgroup during a measurement.
+    healthcheck:
+      test: [ "CMD", "awk", "$$6 == 38412 { found = 1 } END { exit !found }", "/proc/net/sctp/eps" ]
+      start_period: 60s
+      start_interval: 200ms
+      interval: 1h
     networks:
       sbi: { ipv4_address: 10.100.1.5 }
       n2: { ipv4_address: 10.100.2.5 }
@@ -141,7 +150,7 @@ services:
     <<: *ueransim
     command: nr-gnb -c /etc/ueransim/gnb.yaml
     volumes: [ ./config/ueransim/gnb.yaml:/etc/ueransim/gnb.yaml:ro ]
-    depends_on: [ amf ]
+    depends_on: { amf: { condition: service_healthy } }   # NGAP listening, not just the container started
     networks:
       ran: { ipv4_address: 10.100.5.50 }
       n2: { ipv4_address: 10.100.2.50 }

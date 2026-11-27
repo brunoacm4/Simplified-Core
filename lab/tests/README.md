@@ -8,10 +8,10 @@ Expectations come from outside the code under test: Open5GS as shipped, or a rul
 
 | Layer | Where | Status |
 |---|---|---|
-| L0 static: patches, uncommitted code, review rules, image provenance | `lab/tests/test_l0_*.py` | 12 tests |
+| L0 static: patches, uncommitted code, review rules, image provenance | `lab/tests/test_l0_*.py` | 13 tests |
 | L1 Open5GS's own tests (`meson test`), on the default build and on the box build (`notes/adr/0006`) | The fork's `tests/`, run by `lab/tests/test_l1_open5gs.py` and `scenarios/l1.sh` | 33 tests, about 10 min, no lab |
-| L2 functional, on `origem`, `sem-scp` and the box | `lab/tests/test_l2_*.py` | Registration (16 tests, about 2.5 min), factory (14, about 11 min), mobility (10, about 15 min), the factory's whole story (23, about 63 min) |
-| L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (6 tests, about 2.5 min); five faults around the box (45 tests, about 11 min) |
+| L2 functional, on `origem`, `sem-scp`, the box and the box with no NRF | `lab/tests/test_l2_*.py` | Registration (23 tests, about 3 min), factory (20, about 14 min), mobility (14, about 20 min), the factory's whole story (34, about 84 min) |
+| L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (8 tests, about 3.5 min); five faults around the box (61 tests, about 16 min) |
 | L4 resources | Part of L2 and L3 | Unanswered T2 streams at stop; more to come |
 
 ## Running
@@ -25,7 +25,7 @@ cd lab
 python3 -m pytest tests -m l0             # seconds
 python3 -m pytest tests -m '(l2 or l3) and not slow'   # about 5 min, uses the lab
 python3 -m pytest tests -m l1             # about 10 min, Docker only: Open5GS's own tests, two builds
-python3 -m pytest tests -m 'slow and not l1'          # about 2 h: factory, mobility, story, faults
+python3 -m pytest tests -m 'slow and not l1'          # about 2 h 15 min: factory, mobility, story, faults
 ```
 
 L1 copies the fork's working tree, builds it twice in the build image and deletes the builds at the end; it needs about
@@ -74,6 +74,19 @@ unless the scenario stops it, the process that runs the SMF started once, and no
 
 The story runs `baseline` instead of `sem-scp`: its T3512 variant brings an `amf.yaml` with SCP, which would replace
 `sem-scp`'s. A test that checks "the fault happened" exists so that no fault test passes because nothing was injected.
+
+The box arms (`lab.BOX_ARMS`) are `box`, the box with the NRF, and `box-sem-nrf`, the whole core with no NRF
+(variant `sem-nrf`, patch 0021); the story uses their T3512 = 60 s forms. `nrf-down` does not run on `box-sem-nrf`.
+
+### Results, 2026-11-12: the box with no NRF
+
+Fork `v2.8.0-20-g9aef8cc10` plus the code of patch 0021, not yet committed then. Every L2 and L3 test passed on
+`box-sem-nrf` and `box-t3512-sem-nrf`: registration 23/23, late reply 8/8, factory 20/20, mobility 14/14, story
+34/34, and the faults 58/61. The three failures were one run, `pause-pcf` on `box`, with the NRF: the gNB tried
+SCTP 22 ms before the box listened, was refused and never tried again, so no session was set up. Since then the gNB
+starts only when the `amf` service is healthy, which it is once SCTP 38412 listens (`docker-compose.yml`); in the
+19 fault runs after the change the gNB connected 491-874 ms after `ngap_server()`, at the first try. L1 33/33. L0
+12/13: the fork was not committed.
 
 ### Results, 2026-11-09
 
@@ -135,13 +148,14 @@ terminated. With every fault the box ended with the same sessions as `sem-scp`.
 | `test_each_patch_is_its_commit` | Each patch file is byte for byte the diff of its commit, one per commit since the tag, for the fork and UERANSIM | Patches are the record of what changed |
 | `test_fork_has_no_uncommitted_changes` | No uncommitted change in either fork | Item 20: images were built from uncommitted code |
 | `test_box_image_is_built_from_the_current_fork` | The `box` image's `org.opencontainers.image.revision` label matches `git describe` of the fork | Item 20 |
-| `test_smf_transactions_say_smf` | Every `ogs_sbi_xact_add` in `src/smf` sets `requester_nf_type = SMF` | Item 17 |
+| `test_transactions_of_later_parts_name_their_part` | In every box (`src/box/*.c`), each `ogs_sbi_xact_add` of a part after the first sets that part's `requester_nf_type` | Item 17 |
 | `test_smf_reads_of_self_are_known` | Reads of `ogs_sbi_self()->nf_instance` in `src/smf` match a reviewed list | Item 16 |
 | `test_event_ranges_do_not_overlap` | AMF and SMF private events do not share numbers | Item 19 |
 | `test_smf_routes_start_with_nsmf` | Every SMF route and callback starts with `nsmf`, or is `nnrf-nfm` | Decision 2 of patch 0015 |
 | `test_box_configs_have_no_ignored_smf_keys` | No box YAML puts under `smf` a key the box ignores | Item 18 |
 | `test_only_the_box_marks_a_client_in_process` | Only `src/box` turns on T2 | Patch 0016 |
 | `test_first_part_is_self` | The first part of the box is self's NF type | Item 24 |
+| `test_static_peer_table_is_what_each_nf_registers` | The services and API versions of `lib/sbi/peers.c`'s table are those each NF registers in `src/<nf>/sbi-path.c` | `notes/adr/0008` |
 
 Every rule test was checked to fail when its code is broken in memory (2026-11-09): event ranges, first part, an SMF
 route, the SMF's requester type, a new read of self, and an ignored YAML key.

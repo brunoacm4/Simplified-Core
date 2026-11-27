@@ -39,16 +39,17 @@ def test_no_fatal_lines(runs, arm):
     assert not runs[arm]['bad'], f'in the logs of {lab.OUT}: {runs[arm]["bad"]}'
 
 
-@pytest.mark.parametrize('arm', ['sem-scp', 'box'])
+@pytest.mark.parametrize('arm', lab.ARMS[1:])
 @pytest.mark.parametrize('phase', ['registo', 'sessao'])
 def test_ngap_is_what_origem_sends(runs, arm, phase):
     assert runs[arm]['metrics'][phase]['ngap'] == runs['origem']['metrics'][phase]['ngap']
 
 
-@pytest.mark.parametrize('arm', ['sem-scp', 'box'])
+@pytest.mark.parametrize('arm', lab.ARMS[1:])
 def test_pfcp_is_what_origem_sends(runs, arm):
     assert runs[arm]['pfcp'] == runs['origem']['pfcp']
 
 
-def test_box_leaves_no_local_stream_unanswered(runs):
-    assert runs['box']['streams'] == 0, 'the box logged no count, or a count above 0 (revisao-codigo item 26)'
+@pytest.mark.parametrize('arm', lab.BOX_ARMS)
+def test_box_leaves_no_local_stream_unanswered(runs, arm):
+    assert runs[arm]['streams'] == 0, 'the box logged no count, or a count above 0 (revisao-codigo item 26)'

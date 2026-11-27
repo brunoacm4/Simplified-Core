@@ -13,7 +13,7 @@ OUT=$(realpath -m "$1"); mkdir -p "$OUT"
 cd "$(dirname "$0")/.."
 VARIANTE=${VARIANTE:-baseline}
 F=docker-compose.yml
-[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml
+[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml${VARIANTE_EXTRA:+:$VARIANTE_EXTRA}
 export COMPOSE_FILE=$F:variantes/idle/compose.yml:variantes/dois-gnb/compose.yml${DUAS_TA:+:variantes/duas-ta/compose.yml}
 NOME=dois-gnb${DUAS_TA:+-duas-ta}
 CORE=$(docker compose config --services | grep -xE 'nrf|scp|amf|smf|upf|ausf|udm|udr|pcf|nssf|bsf' | tr '\n' ' ')

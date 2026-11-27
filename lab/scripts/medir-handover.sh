@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 N=${N:-10}
 VARIANTE=${VARIANTE:-baseline}
 F=docker-compose.yml
-[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml
+[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml${VARIANTE_EXTRA:+:$VARIANTE_EXTRA}
 export COMPOSE_FILE=$F:variantes/idle/compose.yml:variantes/packetrusher/compose.yml
 NOME=handover
 CORE=$(docker compose config --services | grep -xE 'nrf|scp|amf|smf|upf|ausf|udm|udr|pcf|nssf|bsf' | tr '\n' ' ')

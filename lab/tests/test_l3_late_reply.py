@@ -15,6 +15,7 @@ ARMS = {
     'sem-scp': ('sem-scp', '10.100.1.4', 'smf'),
     'box': ('box', '10.100.1.5', 'amf'),
     'box-t1': ('box', '10.100.1.5', 'amf'),
+    'box-sem-nrf': ('box-sem-nrf', '10.100.1.5', 'amf'),
 }
 
 

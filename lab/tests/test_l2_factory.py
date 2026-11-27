@@ -44,7 +44,7 @@ def test_no_fatal_lines(runs, arm):
     assert not runs[arm]['bad'], f'in the logs of {lab.OUT}: {runs[arm]["bad"]}'
 
 
-@pytest.mark.parametrize('arm', ['sem-scp', 'box'])
+@pytest.mark.parametrize('arm', lab.ARMS[1:])
 @pytest.mark.parametrize('kind', ['ngap', 'pfcp'])
 def test_messages_per_procedure_are_what_origem_sends(runs, arm, kind):
     # A procedure cut by the window's edges can shift the ratio slightly, so 0.02 of slack
@@ -53,5 +53,6 @@ def test_messages_per_procedure_are_what_origem_sends(runs, arm, kind):
         f'origem {per_procedure(runs["origem"], kind):.3f}')
 
 
-def test_box_leaves_no_local_stream_unanswered(runs):
-    assert runs['box']['streams'] == 0, 'the box logged no count, or a count above 0 (revisao-codigo item 26)'
+@pytest.mark.parametrize('arm', lab.BOX_ARMS)
+def test_box_leaves_no_local_stream_unanswered(runs, arm):
+    assert runs[arm]['streams'] == 0, 'the box logged no count, or a count above 0 (revisao-codigo item 26)'

@@ -13,7 +13,7 @@ services:
     restart: unless-stopped
     command: nr-gnb -c /etc/ueransim/gnb.yaml
     volumes: [ ./variantes/dois-gnb/config/ueransim/gnb2.yaml:/etc/ueransim/gnb.yaml:ro ]
-    depends_on: [ amf ]
+    depends_on: { amf: { condition: service_healthy } }   # as gnb in docker-compose.yml
     networks:
       ran: { ipv4_address: 10.100.5.51 }
       n2: { ipv4_address: 10.100.2.51 }

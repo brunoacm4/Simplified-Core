@@ -29,7 +29,7 @@ mkdir -p "$OUT"
 # que anula o de variantes que também mudam o amf.yaml (sem-scp): essas não combinam com a história.
 VARIANTE=${VARIANTE:-baseline}
 F=docker-compose.yml
-[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml
+[ "$VARIANTE" != baseline ] && F=$F:variantes/$VARIANTE/compose.yml${VARIANTE_EXTRA:+:$VARIANTE_EXTRA}
 export COMPOSE_FILE=$F:variantes/t3512-60s/compose.yml:variantes/idle/compose.yml:variantes/fabrica3/compose.yml
 DISPOSITIVOS="sensor-rapido atuador sensor-lento"
 EV="$OUT/$NOME.eventos"

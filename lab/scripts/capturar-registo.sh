@@ -26,7 +26,7 @@ JANELA=${JANELA:-10}             # janela de medição de fundo (antes do UE) e 
 if [ "$VARIANTE" = baseline ]; then
     export COMPOSE_FILE=docker-compose.yml
 else
-    export COMPOSE_FILE=docker-compose.yml:variantes/$VARIANTE/compose.yml
+    export COMPOSE_FILE=docker-compose.yml:variantes/$VARIANTE/compose.yml${VARIANTE_EXTRA:+:$VARIANTE_EXTRA}
 fi
 mkdir -p "$OUT/$NAME-logs"
 

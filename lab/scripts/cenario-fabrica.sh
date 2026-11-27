@@ -59,7 +59,7 @@ export N_VITIMAS=$(soma "$VITIMAS")
 if [ "$VARIANTE" = baseline ]; then
     export COMPOSE_FILE=docker-compose.yml:variantes/idle/compose.yml
 else
-    export COMPOSE_FILE=docker-compose.yml:variantes/$VARIANTE/compose.yml:variantes/idle/compose.yml
+    export COMPOSE_FILE=docker-compose.yml:variantes/$VARIANTE/compose.yml${VARIANTE_EXTRA:+:$VARIANTE_EXTRA}:variantes/idle/compose.yml
 fi
 UES=ue
 if [ -n "$VITIMAS" ]; then

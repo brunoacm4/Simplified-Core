@@ -31,7 +31,7 @@ def test_the_core_survives(runs, kind, arm):
     assert not r['bad'], r['bad']
 
 
-@pytest.mark.parametrize('arm', ['sem-scp', 'box'])
+@pytest.mark.parametrize('arm', lab.ARMS[1:])
 @pytest.mark.parametrize('kind', KINDS)
 def test_events_and_messages_are_what_origem_has(runs, kind, arm):
     """[events, NGAP, PFCP] per kind of event. SBI is left out: the box keeps its AMF-SMF requests inside."""

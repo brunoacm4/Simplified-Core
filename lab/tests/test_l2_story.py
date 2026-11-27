@@ -3,7 +3,7 @@
 Phases: core start, three devices switch on, 7 min of normal traffic, incidents (coverage loss until implicit
 deregistration, a switch-off), and return. T3512 is 60 s.
 
-Arms: origem, baseline and the box with T2. The story's T3512 config brings an amf.yaml with SCP, which would replace
+Arms: origem, baseline, the box with T2, and the box with T2 and no NRF (notes/adr/0007). The story's T3512 config brings an amf.yaml with SCP, which would replace
 sem-scp's, so the separate-NF arm is baseline: our patches with the SCP.
 
 Oracle (notes/adr/0005): NGAP per phase is what origem sends. PFCP per phase is what the separate NFs with the same code
@@ -15,7 +15,8 @@ import lab
 
 pytestmark = [pytest.mark.l2, pytest.mark.slow]
 
-ARMS = ['origem', 'baseline', 'box-t3512']
+ARMS = ['origem', 'baseline', 'box-t3512', 'box-t3512-sem-nrf']
+BOX_ARMS = ['box-t3512', 'box-t3512-sem-nrf']
 PHASES = ['ligar', 'normal', 'incidentes', 'regresso']
 
 # Differences from origem on purpose, from the functional runs of 2026-11-03 (notes/experiencias/2026-11-03-box-funcional):
@@ -45,15 +46,16 @@ def test_no_fatal_lines(runs, arm):
     assert not runs[arm]['bad'], f'in the logs of {lab.OUT}: {runs[arm]["bad"]}'
 
 
-@pytest.mark.parametrize('arm', ['baseline', 'box-t3512'])
+@pytest.mark.parametrize('arm', ARMS[1:])
 @pytest.mark.parametrize('phase', PHASES)
 def test_ngap_is_what_origem_sends(runs, arm, phase):
     assert runs[arm]['phases'][phase]['NGAP'] == runs['origem']['phases'][phase]['NGAP']
 
 
+@pytest.mark.parametrize('arm', BOX_ARMS)
 @pytest.mark.parametrize('phase', PHASES)
-def test_box_pfcp_is_what_separate_nfs_send(runs, phase):
-    assert runs['box-t3512']['phases'][phase]['PFCP'] == runs['baseline']['phases'][phase]['PFCP']
+def test_box_pfcp_is_what_separate_nfs_send(runs, phase, arm):
+    assert runs[arm]['phases'][phase]['PFCP'] == runs['baseline']['phases'][phase]['PFCP']
 
 
 @pytest.mark.parametrize('phase', PHASES)
@@ -65,5 +67,6 @@ def test_pfcp_differs_from_origem_only_on_purpose(runs, phase):
         assert ours == origem
 
 
-def test_box_leaves_no_local_stream_unanswered(runs):
-    assert runs['box-t3512']['streams'] == 0, 'the box logged no count, or a count above 0 (revisao-codigo item 26)'
+@pytest.mark.parametrize('arm', BOX_ARMS)
+def test_box_leaves_no_local_stream_unanswered(runs, arm):
+    assert runs[arm]['streams'] == 0, 'the box logged no count, or a count above 0 (revisao-codigo item 26)'

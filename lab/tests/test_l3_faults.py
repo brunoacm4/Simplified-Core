@@ -15,6 +15,8 @@ pytestmark = [pytest.mark.l3, pytest.mark.slow]
 
 N_UES = 3
 FAULTS = ['pause-udm', 'pause-pcf', 'loss-n4', 'restart-pcf', 'nrf-down']
+# nrf-down stops the NRF, which the arms without it do not have (notes/adr/0007)
+CASES = [(f, arm) for f in FAULTS for arm in lab.ARMS if not (f == 'nrf-down' and arm.endswith('sem-nrf'))]
 
 
 def registration_wait(ue_log):
@@ -40,31 +42,28 @@ def runs(docker):
     lab.down()
     lab.ensure_subscribers(N_UES)
     lab.down()
-    return {(f, arm): lab.fault(arm, f, N_UES) for f in FAULTS for arm in lab.ARMS}
+    return {(f, arm): lab.fault(arm, f, N_UES) for f, arm in CASES}
 
 
-@pytest.mark.parametrize('arm', lab.ARMS)
-@pytest.mark.parametrize('fault', FAULTS)
+@pytest.mark.parametrize('fault,arm', CASES)
 def test_the_fault_happened(runs, fault, arm):
     assert EVIDENCE[fault](runs[(fault, arm)]['out']), f'no sign of {fault} in {runs[(fault, arm)]["out"]}'
 
 
-@pytest.mark.parametrize('arm', lab.ARMS)
-@pytest.mark.parametrize('fault', FAULTS)
+@pytest.mark.parametrize('fault,arm', CASES)
 def test_the_core_survives(runs, fault, arm):
     r = runs[(fault, arm)]
     assert r['smf_starts'] == '1' and not r['not_running'].strip(), r
     assert not r['bad'], r['bad']
 
 
-@pytest.mark.parametrize('fault', FAULTS)
-def test_the_box_ends_where_separate_nfs_end(runs, fault):
-    box, sep = runs[(fault, 'box')], runs[(fault, 'sem-scp')]
-    assert box['sessions'] == sep['sessions'], f"sessions: box {box['sessions']}, sem-scp {sep['sessions']}"
+@pytest.mark.parametrize('fault,arm', [c for c in CASES if c[1] in lab.BOX_ARMS])
+def test_the_box_ends_where_separate_nfs_end(runs, fault, arm):
+    box, sep = runs[(fault, arm)], runs[(fault, 'sem-scp')]
+    assert box['sessions'] == sep['sessions'], f"sessions: {arm} {box['sessions']}, sem-scp {sep['sessions']}"
 
 
-@pytest.mark.parametrize('arm', ['sem-scp', 'box'])
-@pytest.mark.parametrize('fault', FAULTS)
+@pytest.mark.parametrize('fault,arm', [c for c in CASES if c[1] != 'origem'])
 def test_every_session_is_set_up(runs, fault, arm):
     r = runs[(fault, arm)]
     assert int(r['sessions']) >= int(r['expected_sessions']), r
