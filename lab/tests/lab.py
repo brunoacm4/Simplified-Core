@@ -11,23 +11,29 @@ from conftest import LAB
 
 OUT = LAB / 'tests' / 'out' / datetime.now().strftime('%Y-%m-%d-%H%M%S')
 
-# The arms of every box measurement: Open5GS as shipped, separate NFs with our patches, the box with T2, and the box
-# with T2 and no NRF (notes/adr/0007), an extra arm until it passes everything (notes/adr/0008)
-ARMS = ['origem', 'sem-scp', 'box', 'box-sem-nrf']
+# The arms of every box measurement: Open5GS as shipped, separate NFs with our patches, and the product: the box with
+# T2, in a core with no NRF (notes/adr/0007, 0008). Since 2026-11-27 the box with the NRF is no longer tested (Bruno);
+# its config, BRACO=t2, stays to reproduce the earlier numbers.
+ARMS = ['origem', 'sem-scp', 'box']
 BOX_ARMS = [a for a in ARMS if a.startswith('box')]
 
+NO_NRF = 'variantes/sem-nrf/compose.yml'
+
 # How each arm is built. The factory story brings an amf.yaml with SCP, which would replace sem-scp's, so there the
-# separate-NF arm is baseline (with SCP and our patches), and the box uses its T3512 = 60 s config.
+# separate-NF arm is baseline (with SCP and our patches), and the box uses its T3512 = 60 s config. box-t1 is the box
+# with technique T1 and the NRF, as it was, for the late-reply test only.
 VARIANTS = {
     'origem': {'VARIANTE': 'origem'},
     'sem-scp': {'VARIANTE': 'sem-scp'},
-    'box': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2'},
+    'box': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2-sem-nrf', 'VARIANTE_EXTRA': NO_NRF},
     'baseline': {'VARIANTE': 'baseline'},
-    'box-t3512': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2'},
-    'box-sem-nrf': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2-sem-nrf', 'VARIANTE_EXTRA': 'variantes/sem-nrf/compose.yml'},
-    'box-t3512-sem-nrf': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2-sem-nrf',
-                          'VARIANTE_EXTRA': 'variantes/sem-nrf/compose.yml'},
+    'box-t3512': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2-sem-nrf', 'VARIANTE_EXTRA': NO_NRF},
+    'box-t1': {'VARIANTE': 'acesso-sessao', 'BRACO': 'ref'},
 }
+
+
+def has_nrf(arm):
+    return VARIANTS[arm].get('VARIANTE_EXTRA') != NO_NRF
 
 # Lines that must never appear in a core log
 BAD_LINES = re.compile(r'FATAL|should not be reached|ogs_queue_push\(\) failed|Assertion')

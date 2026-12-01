@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.l3, pytest.mark.slow]
 N_UES = 3
 FAULTS = ['pause-udm', 'pause-pcf', 'loss-n4', 'restart-pcf', 'nrf-down']
 # nrf-down stops the NRF, which the arms without it do not have (notes/adr/0007)
-CASES = [(f, arm) for f in FAULTS for arm in lab.ARMS if not (f == 'nrf-down' and arm.endswith('sem-nrf'))]
+CASES = [(f, arm) for f in FAULTS for arm in lab.ARMS if f != 'nrf-down' or lab.has_nrf(arm)]
 
 
 def registration_wait(ue_log):

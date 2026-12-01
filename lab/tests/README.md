@@ -10,8 +10,8 @@ Expectations come from outside the code under test: Open5GS as shipped, or a rul
 |---|---|---|
 | L0 static: patches, uncommitted code, review rules, image provenance | `lab/tests/test_l0_*.py` | 13 tests |
 | L1 Open5GS's own tests (`meson test`), on the default build and on the box build (`notes/adr/0006`) | The fork's `tests/`, run by `lab/tests/test_l1_open5gs.py` and `scenarios/l1.sh` | 33 tests, about 10 min, no lab |
-| L2 functional, on `origem`, `sem-scp`, the box and the box with no NRF | `lab/tests/test_l2_*.py` | Registration (23 tests, about 3 min), factory (20, about 14 min), mobility (14, about 20 min), the factory's whole story (34, about 84 min) |
-| L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (8 tests, about 3.5 min); five faults around the box (61 tests, about 16 min) |
+| L2 functional, on `origem`, `sem-scp` and the box (no NRF) | `lab/tests/test_l2_*.py` | Registration (16 tests, about 2.5 min), factory (14, about 11 min), mobility (10, about 15 min), the factory's whole story (23, about 63 min) |
+| L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (6 tests, about 3 min); five faults around the box (41 tests, about 11 min) |
 | L4 resources | Part of L2 and L3 | Unanswered T2 streams at stop; more to come |
 
 ## Running
@@ -25,7 +25,7 @@ cd lab
 python3 -m pytest tests -m l0             # seconds
 python3 -m pytest tests -m '(l2 or l3) and not slow'   # about 5 min, uses the lab
 python3 -m pytest tests -m l1             # about 10 min, Docker only: Open5GS's own tests, two builds
-python3 -m pytest tests -m 'slow and not l1'          # about 2 h 15 min: factory, mobility, story, faults
+python3 -m pytest tests -m 'slow and not l1'          # about 1 h 40 min: factory, mobility, story, faults
 ```
 
 L1 copies the fork's working tree, builds it twice in the build image and deletes the builds at the end; it needs about
@@ -75,8 +75,23 @@ unless the scenario stops it, the process that runs the SMF started once, and no
 The story runs `baseline` instead of `sem-scp`: its T3512 variant brings an `amf.yaml` with SCP, which would replace
 `sem-scp`'s. A test that checks "the fault happened" exists so that no fault test passes because nothing was injected.
 
-The box arms (`lab.BOX_ARMS`) are `box`, the box with the NRF, and `box-sem-nrf`, the whole core with no NRF
-(variant `sem-nrf`, patch 0021); the story uses their T3512 = 60 s forms. `nrf-down` does not run on `box-sem-nrf`.
+Since 2026-11-27 the arm `box` is the product: the box with T2 in a core with no NRF (`acesso-sessao` plus `sem-nrf`,
+patch 0021, `notes/adr/0008`); the story uses `box-t3512`, its T3512 = 60 s form. The box with the NRF left the
+tests (Bruno, 2026-11-27); its config, `BRACO=t2`, stays to reproduce the earlier numbers. `nrf-down` runs only on
+the arms with an NRF (`lab.has_nrf`). The late-reply test also runs `box-t1`, technique T1 with the NRF, as before.
+
+### Results, 2026-11-27: three arms, `box` with no NRF
+
+Fork `v2.8.0-21-gba9834c97`, image built from it. L0 13/13. Late reply 6/6, factory 14/14, faults 41/41, mobility
+10/10, registration 16/16, story 23/23 (1 h 03 min, on `origem`, `baseline` and `box-t3512`). The first story run
+was stopped as it started, because the machine was needed; the second ran on its own.
+
+Registration first failed twice, `test_ngap_is_what_origem_sends` for `sem-scp` and `box`: 50 against 52. The
+three arms sent the same NGAP messages; `scripts/analisar.py` counted the messages of each packet by capture time,
+and in `origem` two packets, the Authentication request and its response, had the same microsecond, so each counted
+as two. The script now keeps each packet's own count, and the run passed. The same script serves the measurements
+(`scripts/experiencia.sh`), so an earlier per-phase NGAP count could be 2 too high when two packets shared a
+microsecond; the earlier experiments were not rechecked.
 
 ### Results, 2026-11-12: the box with no NRF
 

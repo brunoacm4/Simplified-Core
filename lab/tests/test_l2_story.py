@@ -15,8 +15,8 @@ import lab
 
 pytestmark = [pytest.mark.l2, pytest.mark.slow]
 
-ARMS = ['origem', 'baseline', 'box-t3512', 'box-t3512-sem-nrf']
-BOX_ARMS = ['box-t3512', 'box-t3512-sem-nrf']
+ARMS = ['origem', 'baseline', 'box-t3512']
+BOX_ARMS = ['box-t3512']
 PHASES = ['ligar', 'normal', 'incidentes', 'regresso']
 
 # Differences from origem on purpose, from the functional runs of 2026-11-03 (notes/experiencias/2026-11-03-box-funcional):

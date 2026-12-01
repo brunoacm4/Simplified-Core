@@ -14,16 +14,14 @@ pytestmark = pytest.mark.l3
 ARMS = {
     'sem-scp': ('sem-scp', '10.100.1.4', 'smf'),
     'box': ('box', '10.100.1.5', 'amf'),
-    'box-t1': ('box', '10.100.1.5', 'amf'),
-    'box-sem-nrf': ('box-sem-nrf', '10.100.1.5', 'amf'),
+    'box-t1': ('box-t1', '10.100.1.5', 'amf'),
 }
 
 
 def late_reply(name):
     arm, smf_sbi, service = ARMS[name]
     out = lab.OUT / 'resposta-tardia' / name
-    extra = {'BRACO': 'ref'} if name == 'box-t1' else {}
-    lab.sh(['bash', 'tests/scenarios/late-reply.sh', str(out), smf_sbi, service], arm, **extra)
+    lab.sh(['bash', 'tests/scenarios/late-reply.sh', str(out), smf_sbi, service], arm)
     return dict(l.split('=', 1) for l in (out / 'result').read_text().split() if '=' in l)
 
 

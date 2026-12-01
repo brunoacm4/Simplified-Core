@@ -57,18 +57,17 @@ def main(pcap):
                                              ['frame.time_epoch', 'ip.src', 'ip.dst', '_ws.col.Info',
                                               'ngap.NGAP_PDU', 'ngap.procedureCode', 'ngap.RAN_UE_NGAP_ID']):
         t = float(t)
-        ngap.append((t, NOMES.get(s, s), NOMES.get(d, d), re.sub(r'SACK \([^)]*\) , ', '', i)))
         tipos, procs, ues = tipo.split('#'), proc.split('#'), ue.split('#') if ue else []
+        # The last field is the packet's own number of NGAP messages. It used to be looked up by capture time,
+        # which counted two packets captured in the same microsecond as two messages each (2026-11-27)
+        ngap.append((t, NOMES.get(s, s), NOMES.get(d, d), re.sub(r'SACK \([^)]*\) , ', '', i), len(procs)))
         for k in range(len(procs)):
             pdus.append((t, int(tipos[k]), int(procs[k]), ues[k] if k < len(ues) else None))
     ngap.sort(); pdus.sort()
-    npdus = {}  # nº de PDUs por pacote (instante) para contar mensagens e não pacotes
-    for x in pdus:
-        npdus[x[0]] = npdus.get(x[0], 0) + 1
-    t_initial = next(t for t, s, d, i in ngap if t >= t_ue and 'InitialUEMessage' in i)
-    t_regcomp = next(t for t, s, d, i in ngap if t >= t_ue and 'Registration complete' in i)
-    t_accept = next(t for t, s, d, i in ngap if t >= t_ue and 'Registration accept' in i)
-    t_pdu_setup = next((t for t, s, d, i in ngap if t >= t_ue and 'PDUSessionResourceSetupRequest' in i), None)
+    t_initial = next(t for t, s, d, i, _ in ngap if t >= t_ue and 'InitialUEMessage' in i)
+    t_regcomp = next(t for t, s, d, i, _ in ngap if t >= t_ue and 'Registration complete' in i)
+    t_accept = next(t for t, s, d, i, _ in ngap if t >= t_ue and 'Registration accept' in i)
+    t_pdu_setup = next((t for t, s, d, i, _ in ngap if t >= t_ue and 'PDUSessionResourceSetupRequest' in i), None)
 
     def fase_ngap(t, info):
         if t < t_ue:
@@ -102,7 +101,7 @@ def main(pcap):
 
     # --- ficheiros intermédios ---
     with open(f'{pasta}/{base}.ngap.tsv', 'w') as f:
-        for t, s, d, i in ngap:
+        for t, s, d, i, _ in ngap:
             f.write(f'{fase_ngap(t, i)}\t{t:.6f}\t{s}\t{d}\t{i}\n')
     with open(f'{pasta}/{base}.sbi.tsv', 'w') as f:
         for t, s, d, m, q in sbi:
@@ -112,8 +111,7 @@ def main(pcap):
     M = {'variante': meta.get('variante', '?'), 'corrida': base, 'meta': meta}
     for fase in ('arranque', 'registo', 'sessao'):
         n = 0
-        for tt, s, d, i in ngap:
-            k = npdus.get(tt, 1)
+        for tt, s, d, i, k in ngap:
             if tt >= t_ue and 'Registration complete' in i and 'PDU session establishment request' in i:
                 # pacote com a Registration Complete + o pedido de sessão PDU (2 mensagens NGAP)
                 n += 1 if fase == 'registo' else (k - 1 if fase == 'sessao' else 0)
