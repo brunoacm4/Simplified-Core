@@ -1,7 +1,8 @@
 #!/bin/bash
 # L1 (notes/adr/0005, 0006): Open5GS's own tests on two builds of the fork's working tree.
 #   default  meson setup build-default: separate NFs, the test configs as shipped
-#   box      meson setup build-box -Dbox=true: the 5GC suites start the AMF+SMF box, configs without SCP, T2 on
+#   box      meson setup build-box -Dbox=true: the 5GC suites start the boxes, configs without SCP (and mostly without
+#            NRF), T2 on
 # Each suite runs on its own, and NF processes still running after it are killed and counted: a suite that aborts
 # leaves its NFs running, holding the ports of the next one.
 #
@@ -13,6 +14,8 @@
 #   <build>/results            "<suite> <exit status> <NF processes left>" per line
 #   <build>/<suite>.txt        meson test output, with the error logs
 #   <build>/<suite>.testlog    meson's test log
+#   <build>/<suite>.nfs        the NF binaries seen running during the suite (sampled every 0.2 s), one per line: the
+#                              NFs log only errors in the tests, so this is the evidence of which boxes ran
 #   <build>/configs/           the generated test configs
 # The source copy and the builds are deleted at the end, unless KEEP_BUILD=1.
 #
@@ -48,8 +51,18 @@ timeout 3600 docker run --rm --network "container:$MONGO" --cap-add NET_ADMIN --
         mkdir -p /out/$b/configs && cp build-$b/configs/*.yaml /out/$b/configs/
         : > /out/$b/results
         for t in $(meson test -C build-$b --no-rebuild --list 2>/dev/null | sed "s/.* \/ //"); do
+            ( while :; do
+                  for p in /proc/[0-9]*; do
+                      c=$(tr "\0" " " < $p/cmdline 2>/dev/null)
+                      case "$c" in /out/src/build-*/src/*) echo "${c%% *}";; esac
+                  done
+                  sleep 0.2
+              done ) > /tmp/nfs.raw &
+            watcher=$!
             meson test -C build-$b --no-rebuild --print-errorlogs "$t" > /out/$b/$t.txt 2>&1
             rc=$?
+            kill $watcher; wait $watcher 2>/dev/null
+            sed "s|.*/||" /tmp/nfs.raw | sort -u > /out/$b/$t.nfs
             cp build-$b/meson-logs/testlog.txt /out/$b/$t.testlog
             n=0
             for p in /proc/[0-9]*; do

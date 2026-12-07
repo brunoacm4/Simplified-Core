@@ -21,7 +21,7 @@ first part; the box refuses a peer of a part's type that is not itself.
 Inside the box self is the UDM, so the AUSF sends the UDM's instance id as its own; the UDM only
 checks that it is present and stores it (notes/core/revisao-codigo.md item 29).
 
-Tested (notes/experiencias/2026-12-05-caixa2-primeiro-teste/): the product with both boxes, 5 UEs
+Tested (notes/experiencias/2026-12-05-box2-first-test/): the product with both boxes, 5 UEs
 registered, opened a session and pinged; SBI requests on the bridge per UE 23 -> 14, NGAP 12 per
 UE as before; no discovery failure; 0 local streams left unanswered. A YAML with the UDR peer at
 another address is refused at start-up. On the working tree before the self check: L1 33/33 (one
@@ -30,7 +30,7 @@ L2/L3 22/22, slow L2/L3 87/88 (the story's last phase cut a periodic procedure o
 sensor at its edge, the same procedures in every arm; the lab script was fixed). On this commit:
 L0 13/13, story 23/23.
 
-Measured (notes/experiencias/2026-12-07-caixa2-medicao/), everyone registering at once, median of
+Measured (notes/experiencias/2026-12-07-box2-measurement/), everyone registering at once, median of
 5 runs, product before this patch -> with it: registration with a session 21.5 -> 15.5 ms (1 UE),
 113.4 -> 97.2 ms (20 UEs), 500.0 -> 512.5 ms (100 UEs, ranges overlap); registration alone with
 100 UEs 315.9 -> 369.6 ms (+17%, +10% paired by run); net CPU of the core at 100 UEs 852 -> 659 ms,

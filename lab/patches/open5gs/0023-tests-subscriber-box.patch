@@ -1,0 +1,294 @@
+Tests: the box suites start the UDM+AUSF+UDR box, with no NRF
+
+ADR 0009, L1 (decided by Bruno, 2026-12-07): L1's box suites run with no NRF and static peers, as
+the product runs, so the test app can start the second box; suites that need the NRF stay on the
+first box, with the reason written down.
+
+- configs/box-test-config.py: besides no SCP and box.sbi_in_process, the generated config sets
+  no_nrf and turns every NRF client into the NF's static peers (ADR 0008): the AMF finds the AUSF
+  and the UDM at the UDM's address, the UDM finds itself and the UDR there, the PCF finds the UDR
+  there and the BSF at its own; an AMF after the first gets the AMF+SMF box as its AMF and SMF.
+  --keep-nrf keeps the NRF clients (no SCP, T2 on).
+- configs/meson.build: vonr, transfer and transfer-error-case keep the NRF. vonr: the test's own
+  AF finds the PCF and the BSF through the NRF (tests/af/init.c). transfer, transfer-error-case:
+  the box's SMF part sends to the AMF serving the session by its instance id
+  (src/smf/sbi-path.c), which can be the second AMF; with no NRF the box could know it only as a
+  static AMF peer, which the box refuses (src/box/box.c). Inference: their logs show only a
+  timeout and "Cannot receive SBI message".
+- tests/app/5gc-init.c, app-init.c: with no NRF, the test app starts open5gs-udmausfudrd as udm 0
+  in place of the AUSF, the UDM and the UDR; the default build's start order is unchanged.
+
+Tested: L1 47/47 (lab/tests/test_l1_open5gs.py, 10 min 40 s). The box build's registration,
+slice, 310014 and handover suites ran 6 NF processes (AMF+SMF box, UDM+AUSF+UDR box, BSF, NSSF,
+PCF, UPF), against 11 in the default build, seen in /proc during each suite (lab/tests/scenarios/
+l1.sh), since the NFs log only errors in the tests; the box build's three known failures (items 27
+and 28) kept their signatures.
+
+Commit 313392876 on the fork's panic/v2.8.0 branch.
+
+diff --git a/configs/box-test-config.py b/configs/box-test-config.py
+index cb0c7a3bb..68f9eea0d 100644
+--- a/configs/box-test-config.py
++++ b/configs/box-test-config.py
+@@ -1,41 +1,113 @@
+ #!/usr/bin/env python3
+-# PANIC (notes/adr/0006): the test config of a suite that starts the AMF+SMF box, as the product runs it.
++# PANIC (notes/adr/0006, 0009): the test config of a suite that starts the boxes, as the product runs them.
+ #
+-# - Every NF client points at the NRF instead of the SCP, and no_scp is set: with an SCP configured, Open5GS sends
+-#   requests to a known client through the SCP (lib/sbi/path.c, ogs_sbi_send_request_to_client), so the box's
+-#   in-process shortcut would never run.
++# - No SCP and no NRF (no_scp, no_nrf): with an SCP configured, Open5GS sends requests to a known client through the
++#   SCP (lib/sbi/path.c, ogs_sbi_send_request_to_client), so the boxes' in-process shortcut would never run; and the
++#   UDM+AUSF+UDR box runs only with no NRF (src/box/udm-ausf-udr.c).
++# - Every NF finds its peers in sbi.client.peers (notes/adr/0008), as in the lab's product
++#   (lab/variantes/subscriber-security): the AMF finds the AUSF and the UDM at the second box, which answers at the
++#   UDM's address; the second box finds its own parts there; the PCF finds the UDR there too. An AMF after the first
++#   one (the transfer suites) also gets the first AMF, which is the AMF+SMF box, as its AMF and SMF peer. The first
++#   AMF gets no AMF peer: the box refuses a peer of its parts' types that is not itself (src/box/box.c).
+ # - box.sbi_in_process turns the shortcut on (technique T2, notes/adr/0004).
+ #
++# --keep-nrf, for the suites that need the NRF (Bruno, 2026-12-07: they stay on the first box, with the reason written
++# down; configs/meson.build lists them): no SCP, the clients point at the NRF, and the test app starts the separate
++# AUSF, UDM and UDR, because the second box runs only with no NRF.
++#
+ # Fails, and so fails the set-up, if the stock config no longer has the expected form.
+ #
+-# Use: box-test-config.py <stock config> <output>
++# Use: box-test-config.py [--keep-nrf] <stock config> <output>
++import re
+ import sys
+ 
+-SCP_CLIENT = '      scp:\n        - uri: http://127.0.0.200:7777'
+-NRF_CLIENT = '      nrf:\n        - uri: http://127.0.0.10:7777'
++SCP_CLIENT = '      scp:\n        - uri: http://127.0.0.200:7777\n'
++NRF_CLIENT = '      nrf:\n        - uri: http://127.0.0.10:7777\n'
++
++
++def server(block):
++    m = re.search(r'\n  sbi:\n    server:\n +- address: (\S+)\n', block)
++    return m.group(1) if m else None
++
++
++def peers_block(peers):
++    return '      peers:\n' + ''.join(
++        f'        - type: {t}\n          uri: http://{a}:7777\n' for t, a in peers)
++
+ 
++def set_parameter(src, text, name):
++    if f'#    {name}: true' in text:
++        return text.replace(f'#    {name}: true', f'    {name}: true')
++    if f'\n    {name}: true' not in text:
++        sys.exit(f'{src}: no "{name}" line to set')
++    return text
+ 
+-def main(src, dst):
++
++def main(src, dst, keep_nrf):
+     with open(src) as f:
+         text = f.read()
+ 
+-    if '#    no_scp: true' in text:
+-        text = text.replace('#    no_scp: true', '    no_scp: true')
+-    elif '\n    no_scp: true' not in text:
+-        sys.exit(f'{src}: no "no_scp" line to set')
++    text = set_parameter(src, text, 'no_scp')
+     text = text.replace(SCP_CLIENT, NRF_CLIENT)
++    if not keep_nrf:
++        text = peers(src, set_parameter(src, text, 'no_nrf'))
+ 
+-    left = [l for l in text.splitlines() if '127.0.0.200:7777' in l and not l.lstrip().startswith('#')]
++    live = [l for l in text.splitlines() if not l.lstrip().startswith('#')]
++    left = [l for l in live if '127.0.0.200:7777' in l]
+     if left:
+         sys.exit(f'{src}: SCP clients left: {left}')
+     if '\nbox:' in text:
+         sys.exit(f'{src}: already has a box section')
+ 
+-    text += '\n# PANIC: the box with technique T2 (notes/adr/0006)\nbox:\n  sbi_in_process: true\n'
++    text += '\n# PANIC: the boxes with technique T2 (notes/adr/0006)\nbox:\n  sbi_in_process: true\n'
+ 
+     with open(dst, 'w') as f:
+         f.write(text)
+ 
+ 
++def peers(src, text):
++    """Every NRF client becomes the NF's static peers, or goes."""
++
++    # Top-level sections, in order: the AMF's may repeat (one per AMF instance)
++    blocks = re.split(r'(?m)^(?=[a-z_]+:)', text)
++    name = lambda b: b.split(':', 1)[0]
++    addr = {}
++    for b in blocks:
++        if name(b) not in addr and server(b):
++            addr[name(b)] = server(b)
++    for nf in ('amf', 'udm', 'pcf', 'nssf', 'bsf'):
++        if nf not in addr:
++            sys.exit(f'{src}: no SBI server for {nf}')
++
++    amfs = 0
++    out = []
++    for b in blocks:
++        nf = name(b)
++        peers = []
++        if nf == 'amf':
++            peers = [('AUSF', addr['udm']), ('UDM', addr['udm']), ('NSSF', addr['nssf']), ('PCF', addr['pcf'])]
++            if amfs:
++                peers += [('AMF', addr['amf']), ('SMF', addr['amf'])]
++            amfs += 1
++        elif nf == 'udm':
++            peers = [('UDM', addr['udm']), ('UDR', addr['udm'])]
++        elif nf == 'pcf':
++            peers = [('UDR', addr['udm']), ('BSF', addr['bsf'])]
++        if NRF_CLIENT in b:
++            b = b.replace(NRF_CLIENT, peers_block(peers) if peers else '')
++            # A client left with nothing under it goes too
++            b = re.sub(r'\n    client:\n(?!      )', '\n', b)
++        elif peers:
++            sys.exit(f'{src}: {nf} has no NRF client to replace with its peers')
++        out.append(b)
++    text = ''.join(out)
++
++    if [l for l in text.splitlines() if l == '      nrf:']:
++        sys.exit(f'{src}: NRF clients left')
++    return text
++
++
+ if __name__ == '__main__':
+-    main(sys.argv[1], sys.argv[2])
++    args = sys.argv[1:]
++    keep_nrf = args[:1] == ['--keep-nrf']
++    main(*args[keep_nrf:], keep_nrf)
+diff --git a/configs/meson.build b/configs/meson.build
+index f491527de..3d57937b5 100644
+--- a/configs/meson.build
++++ b/configs/meson.build
+@@ -44,8 +44,8 @@ example_conf = '''
+     transfer-error-case.yaml
+ '''.split()
+ 
+-# PANIC: with the boxes built, the configs of the suites that start the AMF+SMF box are generated as the product runs
+-# it, without SCP and with box.sbi_in_process (notes/adr/0006, box-test-config.py)
++# PANIC: with the boxes built, the configs of the suites that start the boxes are generated as the product runs them,
++# without SCP or NRF and with box.sbi_in_process (notes/adr/0006, 0009, box-test-config.py)
+ box_test_conf = get_option('box') ? '''
+     sample.yaml
+     vonr.yaml
+@@ -55,6 +55,18 @@ box_test_conf = get_option('box') ? '''
+     310014.yaml
+ '''.split() : []
+ 
++# PANIC: the suites that need the NRF keep it, and so run on the first box only, with the separate AUSF, UDM and UDR
++# (Bruno, 2026-12-07, notes/adr/0009):
++# - vonr: the test's own AF finds the PCF and the BSF through the NRF and turns the NRF client on (tests/af/init.c);
++# - transfer, transfer-error-case: two AMFs; the SMF part of the AMF+SMF box sends to the AMF that serves the session
++#   by its instance id (src/smf/sbi-path.c, the N1N2 message transfer), which can be the second AMF; with no NRF the
++#   box could know it only as a static AMF peer, and the box refuses an AMF peer that is not itself (src/box/box.c).
++box_keep_nrf = '''
++    vonr.yaml
++    transfer.yaml
++    transfer-error-case.yaml
++'''.split()
++
+ foreach file : example_conf
+     if box_test_conf.contains(file)
+         stock = configure_file(
+@@ -66,8 +78,9 @@ foreach file : example_conf
+                 output : file,
+                 command : [python3,
+                         join_paths(meson.current_source_dir(),
+-                                'box-test-config.py'),
+-                        '@INPUT@', '@OUTPUT@'])
++                                'box-test-config.py')] +
++                        (box_keep_nrf.contains(file) ? ['--keep-nrf'] : []) +
++                        ['@INPUT@', '@OUTPUT@'])
+     else
+         gen = configure_file(
+                 input : file + '.in',
+diff --git a/tests/app/5gc-init.c b/tests/app/5gc-init.c
+index 7254d812c..9cccc2007 100644
+--- a/tests/app/5gc-init.c
++++ b/tests/app/5gc-init.c
+@@ -100,6 +100,7 @@ int app_initialize(const char *const argv[])
+ {
+     const char *argv_out[OGS_ARG_MAX];
+     bool user_config = false;
++    bool subscriber_box = false;
+     int i = 0;
+ 
+     for (i = 0; argv[i] && i < OGS_ARG_MAX-3; i++) {
+@@ -138,10 +139,22 @@ int app_initialize(const char *const argv[])
+         run_threads("amf", ogs_global_conf()->parameter.amf_count,
+                 argv_out, i, amf_threads);
+ #endif
+-    if (ogs_global_conf()->parameter.no_ausf == 0)
++#if defined(OGS_TEST_BOX)
++    /*
++     * PANIC (notes/adr/0009): with no NRF, the UDM+AUSF+UDR box runs the AUSF,
++     * the UDM and the UDR, known to the tests as udm 0. It runs only with no
++     * NRF, so a box suite that keeps the NRF still starts the three NFs.
++     */
++    subscriber_box = ogs_global_conf()->parameter.no_nrf &&
++        ogs_global_conf()->parameter.no_udm == 0;
++    if (subscriber_box)
++        udm_threads[0] = test_child_create_from(
++                "udm", "box", "udmausfudr", 0, argv_out);
++#endif
++    if (!subscriber_box && ogs_global_conf()->parameter.no_ausf == 0)
+         run_threads("ausf", ogs_global_conf()->parameter.ausf_count,
+                 argv_out, i, ausf_threads);
+-    if (ogs_global_conf()->parameter.no_udm == 0)
++    if (!subscriber_box && ogs_global_conf()->parameter.no_udm == 0)
+         run_threads("udm", ogs_global_conf()->parameter.udm_count,
+                 argv_out, i, udm_threads);
+     if (ogs_global_conf()->parameter.no_pcf == 0)
+@@ -153,7 +166,7 @@ int app_initialize(const char *const argv[])
+     if (ogs_global_conf()->parameter.no_bsf == 0)
+         run_threads("bsf", ogs_global_conf()->parameter.bsf_count,
+                 argv_out, i, bsf_threads);
+-    if (ogs_global_conf()->parameter.no_udr == 0)
++    if (!subscriber_box && ogs_global_conf()->parameter.no_udr == 0)
+         run_threads("udr", ogs_global_conf()->parameter.udr_count,
+                 argv_out, i, udr_threads);
+ 
+diff --git a/tests/app/app-init.c b/tests/app/app-init.c
+index f96988e6f..1b39051f6 100644
+--- a/tests/app/app-init.c
++++ b/tests/app/app-init.c
+@@ -41,6 +41,7 @@ int app_initialize(const char *const argv[])
+ {
+     const char *argv_out[OGS_ARG_MAX];
+     bool user_config = false;
++    bool subscriber_box = false;
+     int i = 0;
+ 
+     for (i = 0; argv[i] && i < OGS_ARG_MAX-3; i++) {
+@@ -91,9 +92,17 @@ int app_initialize(const char *const argv[])
+         amf_thread = test_child_create("amf", 0, argv_out);
+ #endif
+ 
+-    if (ogs_global_conf()->parameter.no_ausf == 0)
++#if defined(OGS_TEST_BOX)
++    /* PANIC: with no NRF, the UDM+AUSF+UDR box, as udm 0 (notes/adr/0009) */
++    subscriber_box = ogs_global_conf()->parameter.no_nrf &&
++        ogs_global_conf()->parameter.no_udm == 0;
++    if (subscriber_box)
++        udm_thread = test_child_create_from(
++                "udm", "box", "udmausfudr", 0, argv_out);
++#endif
++    if (!subscriber_box && ogs_global_conf()->parameter.no_ausf == 0)
+         ausf_thread = test_child_create("ausf", 0, argv_out);
+-    if (ogs_global_conf()->parameter.no_udm == 0)
++    if (!subscriber_box && ogs_global_conf()->parameter.no_udm == 0)
+         udm_thread = test_child_create("udm", 0, argv_out);
+     if (ogs_global_conf()->parameter.no_pcf == 0)
+         pcf_thread = test_child_create("pcf", 0, argv_out);
+@@ -101,7 +110,7 @@ int app_initialize(const char *const argv[])
+         nssf_thread = test_child_create("nssf", 0, argv_out);
+     if (ogs_global_conf()->parameter.no_bsf == 0)
+         bsf_thread = test_child_create("bsf", 0, argv_out);
+-    if (ogs_global_conf()->parameter.no_udr == 0)
++    if (!subscriber_box && ogs_global_conf()->parameter.no_udr == 0)
+         udr_thread = test_child_create("udr", 0, argv_out);
+ 
+     /*

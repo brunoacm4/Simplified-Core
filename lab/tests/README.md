@@ -9,7 +9,7 @@ Expectations come from outside the code under test: Open5GS as shipped, or a rul
 | Layer | Where | Status |
 |---|---|---|
 | L0 static: patches, uncommitted code, review rules, image provenance | `lab/tests/test_l0_*.py` | 13 tests |
-| L1 Open5GS's own tests (`meson test`), on the default build and on the box build (`notes/adr/0006`) | The fork's `tests/`, run by `lab/tests/test_l1_open5gs.py` and `scenarios/l1.sh` | 33 tests, about 10 min, no lab |
+| L1 Open5GS's own tests (`meson test`), on the default build and on the box build (`notes/adr/0006`) | The fork's `tests/`, run by `lab/tests/test_l1_open5gs.py` and `scenarios/l1.sh` | 47 tests, about 11 min, no lab |
 | L2 functional, on `origem`, `sem-scp` and the box (no NRF) | `lab/tests/test_l2_*.py` | Registration (16 tests, about 2.5 min), factory (14, about 11 min), mobility (10, about 15 min), the factory's whole story (23, about 63 min) |
 | L3 faults | `lab/tests/test_l3_*.py`, `lab/tests/scenarios/` | Late PCF reply (6 tests, about 3 min); five faults around the box (41 tests, about 11 min) |
 | L4 resources | Part of L2 and L3 | Unanswered T2 streams at stop; more to come |
@@ -24,7 +24,7 @@ check. L2 and L3 bring the lab up and down, so nothing else may use it meanwhile
 cd lab
 python3 -m pytest tests -m l0             # seconds
 python3 -m pytest tests -m '(l2 or l3) and not slow'   # about 5 min, uses the lab
-python3 -m pytest tests -m l1             # about 10 min, Docker only: Open5GS's own tests, two builds
+python3 -m pytest tests -m l1             # about 11 min, Docker only: Open5GS's own tests, two builds
 python3 -m pytest tests -m 'slow and not l1'          # about 1 h 40 min: factory, mobility, story, faults
 ```
 
@@ -37,13 +37,26 @@ L1 copies the fork's working tree, builds it twice in the build image and delete
 running:
 - **default:** separate NFs, the test configs as shipped;
 - **box:** `-Dbox=true`. The 5GC suites start `open5gs-amfsmfd` in place of the first AMF and the SMF, with configs
-  generated without SCP and with `box.sbi_in_process` (fork: `tests/app/`, `configs/box-test-config.py`).
+  generated without SCP and with `box.sbi_in_process` (fork: `tests/app/`, `configs/box-test-config.py`). Since
+  2026-12-07 the configs also drop the NRF and give every NF its peers, as the product runs, and the suites then start
+  `open5gs-udmausfudrd` in place of the AUSF, the UDM and the UDR (`notes/adr/0009`). The suites that need the NRF keep
+  it and run on the first box only, with the separate AUSF, UDM and UDR (Bruno, 2026-12-07; `KEEP_NRF` in
+  `test_l1_open5gs.py`, `configs/meson.build` in the fork):
+  - `vonr`: the test's own AF finds the PCF and the BSF through the NRF (`open5gs/tests/af/init.c:44-54`);
+  - `transfer`, `transfer-error`: the box's SMF part sends to the AMF serving the session by its instance id
+    (`open5gs/src/smf/sbi-path.c:272-274`), which can be the second AMF; with no NRF the box could know it only as a
+    static AMF peer, which the box refuses (`open5gs/src/box/box.c`). Inference: their logs show only the outcome, a
+    timeout and "Cannot receive SBI message" (`open5gs/src/amf/nnrf-handler.c:334`).
+
+`scenarios/l1.sh` also records the NF binaries seen running during each suite (`<suite>.nfs`), because the NFs log
+only errors in the tests: that is the evidence of which boxes ran.
 
 | Test | Checks |
 |---|---|
 | `test_every_suite_ran` | All 15 suites ran on each build |
 | `test_suite_ends_as_expected` | Each suite passes, or fails with exactly its known signature and nothing else; a known failure that starts passing fails too |
-| `test_box_configs_run_the_product` | The box build's 5GC configs have no SCP client and turn T2 on; the default build's have no box section |
+| `test_box_configs_run_the_product` | The box build's 5GC configs have no SCP client and turn T2 on; no NRF client and peers, except in `KEEP_NRF`; the default build's have no box section |
+| `test_suite_ran_the_boxes` | In the 7 5GC suites: the box build ran `open5gs-amfsmfd`, and `open5gs-udmausfudrd` with no separate AUSF, UDM or UDR where the NRF is gone; elsewhere, and in the default build, the three separate NFs ran |
 
 Known failures, box build only (`KNOWN` in `test_l1_open5gs.py`):
 
@@ -80,7 +93,8 @@ patch 0021, `notes/adr/0008`); the story uses `box-t3512`, its T3512 = 60 s form
 tests (Bruno, 2026-11-27); its config, `BRACO=t2`, stays to reproduce the earlier numbers. `nrf-down` runs only on
 the arms with an NRF (`lab.has_nrf`). The late-reply test also runs `box-t1`, technique T1 with the NRF, as before.
 Since 2026-12-05 the product, so `box` and `box-t3512`, also has the second box, UDM+AUSF+UDR (`subscriber-security`,
-patch 0022, `notes/adr/0009`): `pause-udm` pauses the whole second box. L1 still starts only the first box.
+patch 0022, `notes/adr/0009`): `pause-udm` pauses the whole second box. Since 2026-12-07 L1 starts it too, in the
+suites with no NRF.
 
 ### Results, 2026-12-05 to 2026-12-07: `box` with both boxes
 
@@ -90,7 +104,15 @@ listened (`open5gs/tests/app/5gc-init.c:165` waits a fixed 3 s). Fast L2/L3 22/2
 return phase counted 119 NGAP on `box-t3512` against 116, because the phase ended while the slow sensor's periodic
 service request was starting; the procedures were the same in every arm. With the fixed phase end
 (`scripts/historia-fabrica.sh`, Bruno, 2026-12-07) the story passed 23/23 (1 h 03 min), 116 in every arm. Details:
-`notes/experiencias/2026-12-05-caixa2-primeiro-teste/README.md`.
+`notes/experiencias/2026-12-05-box2-first-test/README.md`.
+
+L1 with the second box, 2026-12-07 (fork `v2.8.0-22-g63d65a47a` plus the uncommitted L1 change): 47/47 after one fix
+to the new test, 10 min 40 s. The run gave 47/49: `test_suite_ran_the_boxes` listed `non3gpp`, which is an EPC suite
+(MME, HSS, SGW, PCRF), so it left the list, and the new tests were rechecked on that run's output. The box build's
+registration, slice, 310014 and handover ran 6 NF processes with no NRF (`open5gs-amfsmfd`, `open5gs-udmausfudrd`,
+BSF, NSSF, PCF, UPF), against 11 in the default build; the same three known failures as before, with the same
+signatures. A first try with every 5GC suite on no NRF (`out/l1-box2-try1`) is how `vonr`, `transfer` and
+`transfer-error` were found to need the NRF.
 
 ### Results, 2026-11-27: three arms, `box` with no NRF
 
