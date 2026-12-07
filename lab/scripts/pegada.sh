@@ -4,6 +4,8 @@
 #
 # Uso: ./scripts/pegada.sh [imagem] > pegada.tsv
 #      (por omissão core-simplified/open5gs:v2.8.0; não toca no lab que estiver a correr)
+# SRC=<folder>: the sources the image was built from, for the line counts (default: the local clone,
+# ../open5gs, which only matches an image built from its current tree)
 #
 # Por função de rede:
 #   linhas     linhas de código em src/<nf>/ no clone local (o que foi compilado para a imagem)
@@ -17,6 +19,7 @@
 set -e
 cd "$(dirname "$0")/.."
 IMG=${1:-core-simplified/open5gs:v2.8.0}
+SRC=${SRC:-../open5gs}
 NFS5G="amf smf upf ausf udm udr pcf bsf nrf nssf scp sepp"
 NFS4G="mme hss pcrf sgwc sgwu"
 
@@ -35,16 +38,22 @@ medir() {  # <nome> <binário> <linhas> <ficheiro de configuração>
 
 printf 'nf\tlinhas\tbinario\tlibs\tlibs_4g\tconfig\n'
 for nf in $NFS5G; do
-    linhas=$(cat ../open5gs/src/$nf/*.c ../open5gs/src/$nf/*.h ../open5gs/src/$nf/*.cpp 2>/dev/null | wc -l)
+    linhas=$(cat $SRC/src/$nf/*.c $SRC/src/$nf/*.h $SRC/src/$nf/*.cpp 2>/dev/null | wc -l)
     conf=lab/config/open5gs/$nf.yaml; [ -f "config/open5gs/$nf.yaml" ] && conf=config/open5gs/$nf.yaml
     medir "$nf" "open5gs-${nf}d" "$linhas" "$conf"
 done
 
-# The box, if the image has it: its lines are the AMF's, the SMF's and src/box
+# The boxes, if the image has them. Lines: their NFs', box.c and box.h (in both binaries), and the box's own file
+# (before the second box, src/box held only the first box's files)
 if docker run --rm --entrypoint sh "$IMG" -c 'test -x /opt/open5gs/bin/open5gs-amfsmfd'; then
-    linhas=$(cat ../open5gs/src/amf/*.c ../open5gs/src/amf/*.h ../open5gs/src/smf/*.c ../open5gs/src/smf/*.h \
-                 ../open5gs/src/box/*.c ../open5gs/src/box/*.h | wc -l)
+    proprio=$(ls $SRC/src/box/*.c $SRC/src/box/*.h | grep -v udm-ausf-udr)
+    linhas=$(cat $SRC/src/amf/*.c $SRC/src/amf/*.h $SRC/src/smf/*.c $SRC/src/smf/*.h $proprio | wc -l)
     medir amfsmf open5gs-amfsmfd "$linhas" variantes/acesso-sessao/config/open5gs/amfsmf-ref.yaml
+fi
+if docker run --rm --entrypoint sh "$IMG" -c 'test -x /opt/open5gs/bin/open5gs-udmausfudrd'; then
+    linhas=$(cat $SRC/src/udm/*.c $SRC/src/udm/*.h $SRC/src/ausf/*.c $SRC/src/ausf/*.h $SRC/src/udr/*.c \
+                 $SRC/src/udr/*.h $SRC/src/box/box.c $SRC/src/box/box.h $SRC/src/box/udm-ausf-udr.c | wc -l)
+    medir udmausfudr open5gs-udmausfudrd "$linhas" variantes/subscriber-security/config/open5gs/udmausfudr.yaml
 fi
 
 docker run --rm --entrypoint sh "$IMG" -c "
