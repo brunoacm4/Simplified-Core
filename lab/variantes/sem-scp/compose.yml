@@ -22,10 +22,10 @@ services:
     depends_on: !override [ nrf ]
     volumes: [ ./variantes/sem-scp/config/open5gs/udm.yaml:/etc/open5gs/udm.yaml:ro ]
   udr:
-    depends_on: !override [ nrf, mongodb ]
+    depends_on: !override { nrf: { condition: service_started }, mongodb: { condition: service_healthy } }
     volumes: [ ./variantes/sem-scp/config/open5gs/udr.yaml:/etc/open5gs/udr.yaml:ro ]
   pcf:
-    depends_on: !override [ nrf, mongodb ]
+    depends_on: !override { nrf: { condition: service_started }, mongodb: { condition: service_healthy } }
     volumes: [ ./variantes/sem-scp/config/open5gs/pcf.yaml:/etc/open5gs/pcf.yaml:ro ]
   nssf:
     depends_on: !override [ nrf ]

@@ -39,6 +39,14 @@ services:
     volumes:
       - mongodb-data:/data/db
       - ../open5gs/misc/db/open5gs-dbctl:/opt/open5gs-dbctl:ro
+    # Healthy once it answers a ping, so that the NFs that open the database at start-up (UDR, PCF, the second box)
+    # start after it: they exit if it refuses the connection, and Docker restarts them (notes/core/revisao-codigo.md
+    # item 30). Once healthy, Docker checks again only every interval, long, as for the AMF.
+    healthcheck:
+      test: [ "CMD", "mongosh", "--quiet", "--eval", "quit(db.runCommand({ ping: 1 }).ok ? 0 : 1)" ]
+      start_period: 60s
+      start_interval: 500ms
+      interval: 1h
     networks:
       sbi: { ipv4_address: 10.100.1.100 }
 
@@ -118,7 +126,7 @@ services:
     <<: *open5gs
     command: open5gs-udrd -c /etc/open5gs/udr.yaml
     volumes: [ ./config/open5gs/udr.yaml:/etc/open5gs/udr.yaml:ro ]
-    depends_on: [ scp, mongodb ]
+    depends_on: { scp: { condition: service_started }, mongodb: { condition: service_healthy } }
     networks:
       sbi: { ipv4_address: 10.100.1.20 }
 
@@ -126,7 +134,7 @@ services:
     <<: *open5gs
     command: open5gs-pcfd -c /etc/open5gs/pcf.yaml
     volumes: [ ./config/open5gs/pcf.yaml:/etc/open5gs/pcf.yaml:ro ]
-    depends_on: [ scp, mongodb ]
+    depends_on: { scp: { condition: service_started }, mongodb: { condition: service_healthy } }
     networks:
       sbi: { ipv4_address: 10.100.1.13 }
 

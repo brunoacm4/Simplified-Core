@@ -13,11 +13,13 @@ OUT = LAB / 'tests' / 'out' / datetime.now().strftime('%Y-%m-%d-%H%M%S')
 
 # The arms of every box measurement: Open5GS as shipped, separate NFs with our patches, and the product: the box with
 # T2, in a core with no NRF (notes/adr/0007, 0008). Since 2026-11-27 the box with the NRF is no longer tested (Bruno);
-# its config, BRACO=t2, stays to reproduce the earlier numbers.
+# its config, BRACO=t2, stays to reproduce the earlier numbers. Since 2026-12-05 the product also has the second box,
+# UDM+AUSF+UDR (notes/adr/0009).
 ARMS = ['origem', 'sem-scp', 'box']
 BOX_ARMS = [a for a in ARMS if a.startswith('box')]
 
 NO_NRF = 'variantes/sem-nrf/compose.yml'
+PRODUCT = f'{NO_NRF}:variantes/subscriber-security/compose.yml'
 
 # How each arm is built. The factory story brings an amf.yaml with SCP, which would replace sem-scp's, so there the
 # separate-NF arm is baseline (with SCP and our patches), and the box uses its T3512 = 60 s config. box-t1 is the box
@@ -25,15 +27,15 @@ NO_NRF = 'variantes/sem-nrf/compose.yml'
 VARIANTS = {
     'origem': {'VARIANTE': 'origem'},
     'sem-scp': {'VARIANTE': 'sem-scp'},
-    'box': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2-sem-nrf', 'VARIANTE_EXTRA': NO_NRF},
+    'box': {'VARIANTE': 'acesso-sessao', 'BRACO': 't2-sem-nrf', 'VARIANTE_EXTRA': PRODUCT},
     'baseline': {'VARIANTE': 'baseline'},
-    'box-t3512': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2-sem-nrf', 'VARIANTE_EXTRA': NO_NRF},
+    'box-t3512': {'VARIANTE': 'acesso-sessao', 'BRACO': 't3512-60s-t2-sem-nrf', 'VARIANTE_EXTRA': PRODUCT},
     'box-t1': {'VARIANTE': 'acesso-sessao', 'BRACO': 'ref'},
 }
 
 
 def has_nrf(arm):
-    return VARIANTS[arm].get('VARIANTE_EXTRA') != NO_NRF
+    return NO_NRF not in VARIANTS[arm].get('VARIANTE_EXTRA', '').split(':')
 
 # Lines that must never appear in a core log
 BAD_LINES = re.compile(r'FATAL|should not be reached|ogs_queue_push\(\) failed|Assertion')

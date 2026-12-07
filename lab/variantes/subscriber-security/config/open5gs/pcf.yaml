@@ -1,0 +1,27 @@
+# variantes/sem-nrf/config/open5gs/pcf.yaml with the second box (notes/adr/0009): the UDR peer is the UDM's
+# address, where the UDM+AUSF+UDR box runs.
+# Baseado em open5gs/configs/open5gs/pcf.yaml.in (v2.8.0).
+# Alterações face ao upstream: endereços (redes do lab) e logging só para stdout.
+# VARIANTE SEM SCP (modelo B, TS 23.501 Anexo E): cliente SBI aponta para a NRF em vez da SCP.
+# VARIANTE SEM NRF (notes/adr/0007): sem-scp's config with no NRF client; the peers it uses, if any, in sbi.client.peers.
+global:
+  parameter:
+    no_nrf: true          # PANIC: no NRF (notes/adr/0007); peers in sbi.client.peers (notes/adr/0008)
+  max:
+    ue: 1024
+db_uri: mongodb://10.100.1.100/open5gs
+pcf:
+  sbi:
+    server:
+      - address: 10.100.1.13
+        port: 7777
+    client:
+      peers:
+        - type: UDR
+          uri: http://10.100.1.12:7777   # the UDM+AUSF+UDR box
+        - type: BSF
+          uri: http://10.100.1.15:7777
+  metrics:
+    server:
+      - address: 10.100.1.13
+        port: 9090

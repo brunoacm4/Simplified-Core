@@ -79,6 +79,18 @@ Since 2026-11-27 the arm `box` is the product: the box with T2 in a core with no
 patch 0021, `notes/adr/0008`); the story uses `box-t3512`, its T3512 = 60 s form. The box with the NRF left the
 tests (Bruno, 2026-11-27); its config, `BRACO=t2`, stays to reproduce the earlier numbers. `nrf-down` runs only on
 the arms with an NRF (`lab.has_nrf`). The late-reply test also runs `box-t1`, technique T1 with the NRF, as before.
+Since 2026-12-05 the product, so `box` and `box-t3512`, also has the second box, UDM+AUSF+UDR (`subscriber-security`,
+patch 0022, `notes/adr/0009`): `pause-udm` pauses the whole second box. L1 still starts only the first box.
+
+### Results, 2026-12-05 to 2026-12-07: `box` with both boxes
+
+Fork working tree of 2026-12-05, then commit `v2.8.0-22-g63d65a47a` (patch 0022) for L0 and the story. L0 13/13.
+L1 32/33, then 33/33: the default build's registration suite failed once because its gNB connected before the AMF
+listened (`open5gs/tests/app/5gc-init.c:165` waits a fixed 3 s). Fast L2/L3 22/22. Slow L2/L3 87/88: the story's
+return phase counted 119 NGAP on `box-t3512` against 116, because the phase ended while the slow sensor's periodic
+service request was starting; the procedures were the same in every arm. With the fixed phase end
+(`scripts/historia-fabrica.sh`, Bruno, 2026-12-07) the story passed 23/23 (1 h 03 min), 116 in every arm. Details:
+`notes/experiencias/2026-12-05-caixa2-primeiro-teste/README.md`.
 
 ### Results, 2026-11-27: three arms, `box` with no NRF
 

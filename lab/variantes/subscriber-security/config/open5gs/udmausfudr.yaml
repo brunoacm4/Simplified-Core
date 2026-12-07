@@ -1,0 +1,41 @@
+# The UDM+AUSF+UDR box (notes/adr/0009), from the sem-nrf configs of the three NFs in one file: the SBI server
+# and client only under udm, the first part (as notes/adr/0003 for the first box). The parts find each other as
+# static peers at the box's own address; box.sbi_in_process makes that technique T2 (notes/adr/0004).
+global:
+  parameter:
+    no_nrf: true          # PANIC: no NRF (notes/adr/0007); peers in sbi.client.peers (notes/adr/0008)
+  max:
+    ue: 1024
+db_uri: mongodb://10.100.1.100/open5gs
+box:
+  sbi_in_process: true
+udm:
+  hnet:
+    - id: 1
+      scheme: 1
+      key: /opt/open5gs/etc/open5gs/hnet/curve25519-1.key
+    - id: 2
+      scheme: 2
+      key: /opt/open5gs/etc/open5gs/hnet/secp256r1-2.key
+    - id: 3
+      scheme: 1
+      key: /opt/open5gs/etc/open5gs/hnet/curve25519-3.key
+    - id: 4
+      scheme: 2
+      key: /opt/open5gs/etc/open5gs/hnet/secp256r1-4.key
+    - id: 5
+      scheme: 1
+      key: /opt/open5gs/etc/open5gs/hnet/curve25519-5.key
+    - id: 6
+      scheme: 2
+      key: /opt/open5gs/etc/open5gs/hnet/secp256r1-6.key
+  sbi:
+    server:
+      - address: 10.100.1.12
+        port: 7777
+    client:
+      peers:
+        - type: UDM       # the AUSF part finds the UDM part here
+          uri: http://10.100.1.12:7777
+        - type: UDR       # the UDM part finds the UDR part here
+          uri: http://10.100.1.12:7777

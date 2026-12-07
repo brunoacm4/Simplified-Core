@@ -148,7 +148,21 @@ sleep 20
 enviar sensor-lento lento-envio
 sleep 60
 kill $R2 2>/dev/null || true
-sleep 12
+# The phase ends between two procedures of the slow sensor, never near one (Bruno, 2026-12-07, notes/decisoes.md §7.5).
+# The slow sensor repeats on its own a service request and, 10 s later, a release, every 16 s: UERANSIM retransmits
+# the PDU session request at each T3580 expiry, and in CM-IDLE that takes a service request. The phase used to end a
+# fixed 12 s after the line above, which cut that cycle anywhere; on 2026-12-05 a service request fell 0.6-0.9 s from
+# the end and was counted in one arm only. Now it ends 2-3 s after the slow sensor's next release (the wait polls the
+# log), 3-4 s before its next service request. In the 19 story runs up to 2026-12-05, that release came 68-72 s after
+# the send and the one before it by 56 s, while this wait starts at about 63 s; the fast sensor's last release was by
+# about 56 s.
+releases() { docker compose logs sensor-lento 2>/dev/null | grep -c "UE switches to state \[CM-IDLE\]" || true; }
+antes=$(releases); espera=0
+until [ "$(releases)" -gt "$antes" ]; do
+    espera=$((espera + 1)); [ "$espera" -gt 60 ] && { echo "slow sensor: no release within 30 s" >&2; break; }
+    sleep 0.5
+done
+sleep 2
 evento "$T_VOLTA" "$(agora)" fase:regresso
 
 # --- fim ---

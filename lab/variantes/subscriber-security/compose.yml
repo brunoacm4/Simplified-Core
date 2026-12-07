@@ -1,0 +1,21 @@
+# "Subscriber and Security" box: the UDM, the AUSF and the UDR in one process (notes/adr/0009), next to the
+# "Access and Session" box, in the core with no NRF. Stack it last:
+#   COMPOSE_FILE=docker-compose.yml:variantes/acesso-sessao/compose.yml:variantes/sem-nrf/compose.yml:variantes/subscriber-security/compose.yml
+# with BRACO=t2-sem-nrf or t3512-60s-t2-sem-nrf, as for the first box alone. Needs the image built with -Dbox=true.
+#
+# The box keeps the service name udm and its address; ausf and udr are off. The first box finds the AUSF and the
+# UDM, and the PCF finds the UDR, at the box's address, so they get their own copies of the sem-nrf configs with
+# that one change. Paths are relative to lab/ (the folder of the first file).
+services:
+  ausf:
+    profiles: [ desativado ]
+  udr:
+    profiles: [ desativado ]
+  udm:
+    command: open5gs-udmausfudrd -c /etc/open5gs/udmausfudr.yaml
+    depends_on: !override { mongodb: { condition: service_healthy } }
+    volumes: !override [ ./variantes/subscriber-security/config/open5gs/udmausfudr.yaml:/etc/open5gs/udmausfudr.yaml:ro ]
+  amf:
+    volumes: !override [ "./variantes/subscriber-security/config/open5gs/amfsmf-${BRACO:-t2-sem-nrf}.yaml:/etc/open5gs/amfsmf.yaml:ro" ]
+  pcf:
+    volumes: !override [ ./variantes/subscriber-security/config/open5gs/pcf.yaml:/etc/open5gs/pcf.yaml:ro ]

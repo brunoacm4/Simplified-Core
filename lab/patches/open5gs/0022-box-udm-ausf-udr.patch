@@ -1,0 +1,487 @@
+Box: the UDM+AUSF+UDR box, "Subscriber and Security"
+
+ADR 0009 (decided by Bruno, 2026-12-05 and 2026-12-07): one thread with the UDR's MongoDB queries
+inline; the parts reach each other through static peers at the box's own address; the UDM is the
+first part; the box refuses a peer of a part's type that is not itself.
+
+- src/box/udm-ausf-udr.c (new), binary open5gs-udmausfudrd: one YAML with the sections global,
+  udm, ausf and udr; the SBI server and client under udm. It runs only with global.parameter.no_nrf
+  and no NRF or SCP client. The UDM's sbi_open builds self and starts the server for the three
+  parts. The three NFs have no private events, so their event ranges are empty.
+- src/box/box.c: box_self_client() (shared with the first box) gives self a client, which every
+  peer at the box's address shares, and marks it in-process with box.sbi_in_process (technique T2,
+  ADR 0004); box_sbi_in_process() moves here from amf-smf.c. box_start() refuses a peer whose type
+  is one of the box's parts unless it shares self's client: a peer at another address would work
+  over HTTP/2 and nothing would show it.
+- src/ausf/sbi-path.c: the AUSF names itself as the requester of its transactions (review item
+  17), so its responses reach its own state machine in the box.
+- get_ue_load, the only symbol clash of the three NFs, becomes ausf_get_ue_load and
+  udm_get_ue_load.
+
+Inside the box self is the UDM, so the AUSF sends the UDM's instance id as its own; the UDM only
+checks that it is present and stores it (notes/core/revisao-codigo.md item 29).
+
+Tested (notes/experiencias/2026-12-05-caixa2-primeiro-teste/): the product with both boxes, 5 UEs
+registered, opened a session and pinged; SBI requests on the bridge per UE 23 -> 14, NGAP 12 per
+UE as before; no discovery failure; 0 local streams left unanswered. A YAML with the UDR peer at
+another address is refused at start-up. On the working tree before the self check: L1 33/33 (one
+start-up timing failure of the default build's registration suite, which passed on rerun), fast
+L2/L3 22/22, slow L2/L3 87/88 (the story's last phase cut a periodic procedure of the slow
+sensor at its edge, the same procedures in every arm; the lab script was fixed). On this commit:
+L0 13/13, story 23/23.
+
+Measured (notes/experiencias/2026-12-07-caixa2-medicao/), everyone registering at once, median of
+5 runs, product before this patch -> with it: registration with a session 21.5 -> 15.5 ms (1 UE),
+113.4 -> 97.2 ms (20 UEs), 500.0 -> 512.5 ms (100 UEs, ranges overlap); registration alone with
+100 UEs 315.9 -> 369.6 ms (+17%, +10% paired by run); net CPU of the core at 100 UEs 852 -> 659 ms,
+memory 149 -> 127 MiB.
+
+Commit 63d65a47a on the fork's panic/v2.8.0 branch.
+
+diff --git a/src/ausf/ausf-sm.c b/src/ausf/ausf-sm.c
+index 61f8785f7..3c80c26e6 100644
+--- a/src/ausf/ausf-sm.c
++++ b/src/ausf/ausf-sm.c
+@@ -408,7 +408,7 @@ void ausf_state_operational(ogs_fsm_t *s, ausf_event_t *e)
+             ogs_assert(nf_instance);
+             ogs_assert(OGS_FSM_STATE(&nf_instance->sm));
+ 
+-            ogs_sbi_self()->nf_instance->load = get_ue_load();
++            ogs_sbi_self()->nf_instance->load = ausf_get_ue_load();
+ 
+             ogs_fsm_dispatch(&nf_instance->sm, e);
+             if (OGS_FSM_CHECK(&nf_instance->sm, ogs_sbi_nf_state_exception))
+diff --git a/src/ausf/context.c b/src/ausf/context.c
+index 12cbde0b2..0102baf4f 100644
+--- a/src/ausf/context.c
++++ b/src/ausf/context.c
+@@ -235,7 +235,7 @@ ausf_ue_t *ausf_ue_find_by_id(ogs_pool_id_t id)
+     return ogs_pool_find_by_id(&ausf_ue_pool, id);
+ }
+ 
+-int get_ue_load(void)
++int ausf_get_ue_load(void)
+ {
+     return (((ogs_pool_size(&ausf_ue_pool) -
+             ogs_pool_avail(&ausf_ue_pool)) * 100) /
+diff --git a/src/ausf/context.h b/src/ausf/context.h
+index e885d6f8a..0a177370e 100644
+--- a/src/ausf/context.h
++++ b/src/ausf/context.h
+@@ -96,7 +96,8 @@ ausf_ue_t *ausf_ue_find_by_suci_or_supi(char *suci_or_supi);
+ ausf_ue_t *ausf_ue_find_by_ctx_id(char *ctx_id);
+ ausf_ue_t *ausf_ue_find_by_id(ogs_pool_id_t id);
+ 
+-int get_ue_load(void);
++/* PANIC: prefixed, because the AUSF and the UDM share a box (notes/adr/0009) */
++int ausf_get_ue_load(void);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/ausf/sbi-path.c b/src/ausf/sbi-path.c
+index aa2522096..cab730e82 100644
+--- a/src/ausf/sbi-path.c
++++ b/src/ausf/sbi-path.c
+@@ -104,6 +104,9 @@ int ausf_sbi_discover_and_send(
+         return OGS_ERROR;
+     }
+ 
++    /* PANIC: in a box, self may be another NF type */
++    xact->requester_nf_type = OpenAPI_nf_type_AUSF;
++
+     xact->assoc_stream_id = ogs_sbi_id_from_stream(stream);
+     ogs_assert(xact->assoc_stream_id >= OGS_MIN_POOL_ID &&
+             xact->assoc_stream_id <= OGS_MAX_POOL_ID);
+diff --git a/src/box/amf-smf.c b/src/box/amf-smf.c
+index 101c28040..411afd4bb 100644
+--- a/src/box/amf-smf.c
++++ b/src/box/amf-smf.c
+@@ -54,36 +54,6 @@ static bool uses_db(void)
+     return amf_self()->persistence.enabled || smf_self()->persistence.enabled;
+ }
+ 
+-/* box.sbi_in_process: technique T2 instead of T1 (notes/adr/0004) */
+-static bool sbi_in_process(void)
+-{
+-    yaml_document_t *document = ogs_app()->document;
+-    ogs_yaml_iter_t root_iter, box_iter;
+-    bool enabled = false;
+-
+-    ogs_assert(document);
+-
+-    ogs_yaml_iter_init(&root_iter, document);
+-    while (ogs_yaml_iter_next(&root_iter)) {
+-        const char *root_key = ogs_yaml_iter_key(&root_iter);
+-        ogs_assert(root_key);
+-        if (strcmp(root_key, "box"))
+-            continue;
+-
+-        ogs_yaml_iter_recurse(&root_iter, &box_iter);
+-        while (ogs_yaml_iter_next(&box_iter)) {
+-            const char *box_key = ogs_yaml_iter_key(&box_iter);
+-            ogs_assert(box_key);
+-            if (!strcmp(box_key, "sbi_in_process"))
+-                enabled = ogs_yaml_iter_bool(&box_iter);
+-            else
+-                ogs_warn("unknown key `%s`", box_key);
+-        }
+-    }
+-
+-    return enabled;
+-}
+-
+ int app_initialize(const char *const argv[])
+ {
+     int rv;
+@@ -154,17 +124,9 @@ int app_initialize(const char *const argv[])
+     rv = amf_part_open();
+     if (rv != OGS_OK) return rv;
+ 
+-    /* The SMF part reaches the AMF part through self, which has no client */
+-    ogs_sbi_client_associate(ogs_sbi_self()->nf_instance);
+-
+-    /* The local SMF instance has the same address, so the same client */
+-    if (sbi_in_process()) {
+-        ogs_sbi_client_t *client =
+-            NF_INSTANCE_CLIENT(ogs_sbi_self()->nf_instance);
+-        ogs_assert(client);
+-        client->in_process = true;
+-        ogs_info("SBI between the parts: in-process");
+-    }
++    /* The SMF part reaches the AMF part through self, which has no client.
++     * The local SMF instance has the same address, so the same client */
++    box_self_client();
+ 
+     smf_part_subscribe();
+ 
+diff --git a/src/box/box.c b/src/box/box.c
+index 8bf1aa219..1f9e7847a 100644
+--- a/src/box/box.c
++++ b/src/box/box.c
+@@ -170,6 +170,93 @@ void box_warn_ignored_keys(const char *section)
+     }
+ }
+ 
++bool box_sbi_in_process(void)
++{
++    yaml_document_t *document = ogs_app()->document;
++    ogs_yaml_iter_t root_iter, box_iter;
++    bool enabled = false;
++
++    ogs_assert(document);
++
++    ogs_yaml_iter_init(&root_iter, document);
++    while (ogs_yaml_iter_next(&root_iter)) {
++        const char *root_key = ogs_yaml_iter_key(&root_iter);
++        ogs_assert(root_key);
++        if (strcmp(root_key, "box"))
++            continue;
++
++        ogs_yaml_iter_recurse(&root_iter, &box_iter);
++        while (ogs_yaml_iter_next(&box_iter)) {
++            const char *box_key = ogs_yaml_iter_key(&box_iter);
++            ogs_assert(box_key);
++            if (!strcmp(box_key, "sbi_in_process"))
++                enabled = ogs_yaml_iter_bool(&box_iter);
++            else
++                ogs_warn("unknown key `%s`", box_key);
++        }
++    }
++
++    return enabled;
++}
++
++void box_self_client(void)
++{
++    ogs_sbi_client_t *client = NULL;
++
++    /* Any instance at this address, a static peer too, shares this client */
++    ogs_sbi_client_associate(ogs_sbi_self()->nf_instance);
++
++    if (box_sbi_in_process()) {
++        client = NF_INSTANCE_CLIENT(ogs_sbi_self()->nf_instance);
++        ogs_assert(client);
++        client->in_process = true;
++        ogs_info("SBI between the parts: in-process");
++    }
++}
++
++/*
++ * A peer of a part's type must be the box itself, so it must share self's
++ * client: then box.sbi_in_process keeps its requests in the process. A peer at
++ * another address, or at the box's own address under another name, would work
++ * over HTTP/2 and nothing would show it (notes/adr/0009, decision 2).
++ */
++static bool peers_are_the_box(void)
++{
++    ogs_sbi_nf_instance_t *self = ogs_sbi_self()->nf_instance;
++    ogs_sbi_nf_instance_t *nf_instance = NULL;
++    ogs_sbi_nf_service_t *nf_service = NULL;
++    void *client = NF_INSTANCE_CLIENT(self);
++    bool ok = true;
++    int i;
++
++    ogs_list_for_each(&ogs_sbi_self()->nf_instance_list, nf_instance) {
++        if (nf_instance == self) continue;
++
++        for (i = 0; i < num_of_parts; i++)
++            if (nf_instance->nf_type == parts[i].nf_type) break;
++        if (i == num_of_parts) continue;
++
++        if (!client || NF_INSTANCE_CLIENT(nf_instance) != client) {
++            ogs_error("[%s] Peer [%s] is not the box itself",
++                    OpenAPI_nf_type_ToString(nf_instance->nf_type),
++                    nf_instance->id);
++            ok = false;
++            continue;
++        }
++        ogs_list_for_each(&nf_instance->nf_service_list, nf_service) {
++            if (nf_service->client != client) {
++                ogs_error("[%s] Peer [%s]: service [%s] is not the box itself",
++                        OpenAPI_nf_type_ToString(nf_instance->nf_type),
++                        nf_instance->id,
++                        OpenAPI_service_name_ToString(nf_service->name));
++                ok = false;
++            }
++        }
++    }
++
++    return ok;
++}
++
+ int box_start(const box_part_t *table, int num)
+ {
+     int i;
+@@ -180,6 +267,8 @@ int box_start(const box_part_t *table, int num)
+     parts = table;
+     num_of_parts = num;
+ 
++    if (!peers_are_the_box()) return OGS_ERROR;
++
+     /* The ranges are the only thing that tells private events apart */
+     for (i = 1; i < num_of_parts; i++)
+         ogs_assert(parts[i - 1].event_top <= parts[i].event_base);
+diff --git a/src/box/box.h b/src/box/box.h
+index 2f2af08aa..ca1fef6fc 100644
+--- a/src/box/box.h
++++ b/src/box/box.h
+@@ -28,12 +28,24 @@ typedef struct box_part_s {
+     void *state_final;
+ } box_part_t;
+ 
++/* After box_self_client(). Refuses a peer of a part's type that is not the box
++ * itself (notes/adr/0009, decision 2) */
+ int box_start(const box_part_t *parts, int num_of_parts);
+ void box_stop(void);
+ 
+ /* Warns about the keys under section that only the first part's section sets */
+ void box_warn_ignored_keys(const char *section);
+ 
++/* box.sbi_in_process in the YAML: technique T2 instead of T1 (notes/adr/0004) */
++bool box_sbi_in_process(void);
++
++/*
++ * Gives self a client, after the SBI open: the parts reach each other at the
++ * box's own address, so through this client. With box.sbi_in_process, it
++ * delivers in-process (technique T2).
++ */
++void box_self_client(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/box/meson.build b/src/box/meson.build
+index ea2a14862..0522be4b4 100644
+--- a/src/box/meson.build
++++ b/src/box/meson.build
+@@ -16,3 +16,20 @@ executable('open5gs-amfsmfd',
+     dependencies : [libamf_dep, libsmf_dep],
+     install_rpath : libdir,
+     install : true)
++
++# The UDM, the AUSF and the UDR in one process (notes/adr/0009)
++udmausfudr_sources = files('''
++    box.h
++    box.c
++
++    udm-ausf-udr.c
++    ../main.c
++'''.split())
++
++executable('open5gs-udmausfudrd',
++    sources : udmausfudr_sources,
++    c_args : '-DDEFAULT_CONFIG_FILENAME="@0@/udmausfudr.yaml"'.format(open5gs_sysconfdir),
++    include_directories : srcinc,
++    dependencies : [libudm_dep, libausf_dep, libudr_dep],
++    install_rpath : libdir,
++    install : true)
+diff --git a/src/box/udm-ausf-udr.c b/src/box/udm-ausf-udr.c
+new file mode 100644
+index 000000000..cf640fa45
+--- /dev/null
++++ b/src/box/udm-ausf-udr.c
+@@ -0,0 +1,124 @@
++/*
++ * PANIC: the "Subscriber and Security" box, the UDM, the AUSF and the UDR in
++ * one process (notes/adr/0009).
++ *
++ * One YAML with the sections global, udm, ausf and udr: the SBI server and
++ * client are under udm, the first part. The box runs only with no NRF and no
++ * SCP (global.parameter.no_nrf, notes/adr/0007): its parts find each other as
++ * static peers that point at the box's own address (sbi.client.peers, notes/
++ * adr/0008), so through the box's own client; box_start() refuses a UDM, AUSF
++ * or UDR peer that is not. With box.sbi_in_process that client delivers
++ * in-process (technique T2, notes/adr/0004), as in the first box.
++ *
++ * The three NFs have no private events, so their ranges are empty: every event
++ * is an SBI message or an SBI timer, and box.c routes those.
++ *
++ * Inside the box, self is the UDM, so the AUSF sends the UDM's instance id as
++ * its own (src/ausf/nudm-build.c:48,100,155). The UDM only stores it.
++ */
++
++#include "ogs-app.h"
++#include "ogs-dbi.h"
++
++#include "../udm/context.h"
++#include "../udm/sbi-path.h"
++#include "../ausf/context.h"
++#include "../udr/context.h"
++
++/* Last: each NF's context.h sets OGS_LOG_DOMAIN to its own, box.h to the box's */
++#include "box.h"
++
++static const box_part_t parts[] = {
++    { OpenAPI_nf_type_UDM, "/nudm-", 0, 0, udm_state_initial, udm_state_final },
++    { OpenAPI_nf_type_AUSF, "/nausf-", 0, 0,
++      ausf_state_initial, ausf_state_final },
++    { OpenAPI_nf_type_UDR, "/nudr-", 0, 0, udr_state_initial, udr_state_final },
++};
++
++static int initialized = 0;
++
++int app_initialize(const char *const argv[])
++{
++    int rv;
++
++    ogs_log_install_domain(&__box_log_domain, "box", ogs_core()->log.level);
++
++    rv = ogs_app_parse_local_conf("udm");
++    if (rv != OGS_OK) return rv;
++
++    ogs_sbi_context_init(OpenAPI_nf_type_UDM);
++
++    udm_context_init();
++    ausf_context_init();
++    udr_context_init();
++
++    rv = ogs_log_config_domain(
++            ogs_app()->logger.domain, ogs_app()->logger.level);
++    if (rv != OGS_OK) return rv;
++
++    /* Also adds the static peers, the box itself among them */
++    rv = ogs_sbi_context_parse_config("udm", "nrf", "scp");
++    if (rv != OGS_OK) return rv;
++
++    /* The NRF and SCP instances always exist; a client means one is in use */
++    if (!ogs_global_conf()->parameter.no_nrf ||
++        NF_INSTANCE_CLIENT(ogs_sbi_self()->nrf_instance) ||
++        NF_INSTANCE_CLIENT(ogs_sbi_self()->scp_instance)) {
++        ogs_error("The UDM+AUSF+UDR box runs only with no NRF and no SCP: "
++                "global.parameter.no_nrf and sbi.client.peers "
++                "(notes/adr/0007, 0009)");
++        return OGS_ERROR;
++    }
++
++    box_warn_ignored_keys("ausf");
++    box_warn_ignored_keys("udr");
++
++    rv = udm_context_parse_config();
++    if (rv != OGS_OK) return rv;
++
++    rv = ausf_context_parse_config();
++    if (rv != OGS_OK) return rv;
++
++    rv = udr_context_parse_config();
++    if (rv != OGS_OK) return rv;
++
++    rv = ogs_dbi_init(ogs_app()->db_uri);
++    if (rv != OGS_OK) return rv;
++
++    /*
++     * The UDM's: self's profile and the SBI server, for the three parts. The
++     * AUSF's and the UDR's would build self and start the server again, and
++     * the rest of what they do is for the NRF, which the box has not.
++     */
++    rv = udm_sbi_open();
++    if (rv != OGS_OK) return rv;
++
++    box_self_client();
++
++    rv = box_start(parts, OGS_ARRAY_SIZE(parts));
++    if (rv != OGS_OK) return rv;
++
++    initialized = 1;
++
++    ogs_info("UDM+AUSF+UDR box initialize...done");
++
++    return OGS_OK;
++}
++
++void app_terminate(void)
++{
++    if (!initialized) return;
++
++    box_stop();
++
++    udm_sbi_close();
++
++    ogs_dbi_final();
++
++    udr_context_final();
++    ausf_context_final();
++    udm_context_final();
++    ogs_sbi_context_final();
++
++    ogs_info("UDM+AUSF+UDR box terminate...done");
++}
+diff --git a/src/udm/context.c b/src/udm/context.c
+index aa9279c63..d84d8a465 100644
+--- a/src/udm/context.c
++++ b/src/udm/context.c
+@@ -432,7 +432,7 @@ udm_sdm_subscription_t *udm_sdm_subscription_find_by_id(char *id)
+             id, strlen(id));
+ }
+ 
+-int get_ue_load(void)
++int udm_get_ue_load(void)
+ {
+     return (((ogs_pool_size(&udm_ue_pool) -
+             ogs_pool_avail(&udm_ue_pool)) * 100) /
+diff --git a/src/udm/context.h b/src/udm/context.h
+index a4f4d7b66..6f5692a49 100644
+--- a/src/udm/context.h
++++ b/src/udm/context.h
+@@ -127,7 +127,8 @@ void udm_sdm_subscription_remove(udm_sdm_subscription_t *subscription);
+ void udm_sdm_subscription_remove_all(udm_ue_t *udm_ue);
+ udm_sdm_subscription_t *udm_sdm_subscription_find_by_id(char *id);
+ 
+-int get_ue_load(void);
++/* PANIC: prefixed, because the AUSF and the UDM share a box (notes/adr/0009) */
++int udm_get_ue_load(void);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/udm/udm-sm.c b/src/udm/udm-sm.c
+index f6744f2f4..0c5643fce 100644
+--- a/src/udm/udm-sm.c
++++ b/src/udm/udm-sm.c
+@@ -568,7 +568,7 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+             ogs_assert(nf_instance);
+             ogs_assert(OGS_FSM_STATE(&nf_instance->sm));
+ 
+-            ogs_sbi_self()->nf_instance->load = get_ue_load();
++            ogs_sbi_self()->nf_instance->load = udm_get_ue_load();
+ 
+             ogs_fsm_dispatch(&nf_instance->sm, e);
+             if (OGS_FSM_CHECK(&nf_instance->sm, ogs_sbi_nf_state_exception))

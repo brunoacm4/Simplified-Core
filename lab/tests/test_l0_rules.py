@@ -105,13 +105,14 @@ def test_box_configs_have_no_ignored_smf_keys():
 
 
 def test_only_the_box_marks_a_client_in_process():
-    """Patch 0016: separate NFs never reach the T2 path, because only the box sets in_process."""
+    """Patch 0016: separate NFs never reach the T2 path, because only the box sets in_process. Since step 5 the setter
+    is box_self_client() in src/box/box.c, which only the boxes' executables compile (src/box/meson.build)."""
     setters = []
     for folder in ('src', 'lib'):
         for path in (OPEN5GS / folder).rglob('*.c'):
             if re.search(r'in_process\s*=\s*true', path.read_text(errors='replace')):
                 setters.append(str(path.relative_to(OPEN5GS)))
-    assert setters == ['src/box/amf-smf.c'], f'files that set in_process = true: {setters}'
+    assert setters == ['src/box/box.c'], f'files that set in_process = true: {setters}'
 
 
 def registered_services(nf):
@@ -143,8 +144,11 @@ def test_static_peer_table_is_what_each_nf_registers():
 
 
 def test_first_part_is_self():
-    """Item 24: the first part gets NRF management and whatever has no owner. It must be the NF type that self has."""
-    box = source('src/box/amf-smf.c')
-    self_type = re.search(r'ogs_sbi_context_init\(OpenAPI_nf_type_(\w+)\)', box).group(1)
-    first = re.search(r'parts\[\] = \{\s*\{\s*OpenAPI_nf_type_(\w+)', box).group(1)
-    assert first == self_type, f'the first part is {first}, self is {self_type}'
+    """Item 24: the first part gets NRF management and whatever has no owner. It must be the NF type that self has,
+    in every box."""
+    tables = box_tables()
+    assert set(tables) == {'amf-smf.c', 'udm-ausf-udr.c'}, tables
+    for name, types in tables.items():
+        box = source(f'src/box/{name}')
+        self_type = re.search(r'ogs_sbi_context_init\(OpenAPI_nf_type_(\w+)\)', box).group(1)
+        assert types[0] == self_type, f'{name}: the first part is {types[0]}, self is {self_type}'
