@@ -107,7 +107,8 @@ Since 2026-12-07 the first box can also stop registering with the UDM and subscr
 ### Results, 2026-12-07 and 2026-12-08: the ADR 0010 key
 
 Fork `v2.8.0-23-g313392876` plus the uncommitted ADR 0010 change (patch 0024), which changed during the runs
-(`notes/adr/0010`, Consequences). Image `core-simplified/open5gs:box` built from the final tree.
+(`notes/adr/0010`, Consequences). Image `core-simplified/open5gs:box` built from the final tree. After the fork commit
+(`v2.8.0-24-g2447baf17`), the image rebuilt from it: L0 13/13.
 
 Key off, as the tests run by default: L1 47/47 on every tree (`out/2026-12-07-214613`, `-220859`, `-232421`, and
 `-234952` on the final tree); on the final tree, fast L2/L3 22/22 (`out/2026-12-08-004630`) and slow L2/L3 88/88

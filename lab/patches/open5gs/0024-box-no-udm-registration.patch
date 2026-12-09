@@ -1,0 +1,1389 @@
+Box: no_udm_registration, the first box can stop the UDM registrations and subscriptions
+
+ADR 0010, phase 2 option B (decided by Bruno, 2026-12-07): with box.no_udm_registration, off by
+default, the AMF+SMF box neither registers its AMF and SMF parts with the UDM (Nudm_UECM) nor
+subscribes to the UDM's data changes (Nudm_SDM subscriptions), and skips the matching
+deregistrations and unsubscriptions. The UDM only stores those registrations in the UDR and never
+notifies (src/udm/nudr-build.c); the UDR keeps from them only the IMEISV, which only the WebUI
+shows (src/udr/nudr-handler.c); the AMF reads only the UECM status. In a one-AMF SNPN they only
+let another AMF find the device.
+
+- AMF: amf_ue_sbi_udm_register() sends the UECM registration, or with the key the am-data read
+  that the registration's answer would start. udm_data_read (UDM_DATA_READ) takes the place of
+  UDM_SDM_SUBSCRIBED as the "data already read" marker, and is cleared wherever a deregistration
+  decides the SDM unsubscribe (8 places). There, with the key, amf_ue_sbi_udm_deregistered() goes
+  on as the UECM deregistration's answer would: the authentication result's removal at the AUSF,
+  then the sessions' release for a deregistration by the network, then the AM policy's deletion
+  (upstream's path with no subscription skips the first two, and the AUSF kept a context per
+  deregistration).
+- SMF: smf_sbi_send_uecm() skips the UECM requests and posts SMF_EVT_UECM_SKIPPED, which runs the
+  answer's chain (uecm_done, moved unchanged out of smf_state_operational) on the next loop turn:
+  a synchronous SMF_SESS_CLEAR would free the session under its callers. With the key the sm-data
+  read goes on as the subscription's answer would (sdm_subscribed, moved unchanged).
+- Late answers of a deregistration overtaken by a new registration: security_mode,
+  initial_context_setup and exception ignore the AM policy DELETE answer, as authentication already
+  did (it aborted the AMF); authentication ignores the AUSF's DELETE answer before its status
+  check, as the other three already did (its 204 would reject the new registration). Upstream's
+  chain reaches these after the UDM steps; upstream has the same holes when it gets there before
+  the new registration (inference, not reproduced).
+- box: box_no_udm_registration(); configs/box-test-config.py adds the key to the generated test
+  configs with BOX_NO_UDM_REGISTRATION=1.
+
+Measured (notes/experiencias/2026-12-07-no-udm-registration/, 5 runs, arms interleaved): with 100
+UEs at once, against the product without the key, registration 353.4 -> 323.6 ms per UE at the
+median, registration with a session 485.6 -> 435.5 ms, net CPU 624.1 -> 529.4 ms, memory 126.9 ->
+124.9 MiB; SBI on the bridge per UE 14 -> 10, NGAP 12 in both.
+
+Known with the key on (notes/adr/0011, Proposed): a new authentication of the same identity can
+overtake the AUSF removal of the previous one, and the AUSF then frees the context the new one
+uses; L1's dereg-test timed out on it once.
+
+Tested (lab/tests/README.md, 2026-12-07 and 2026-12-08): key off, as by default, L1 47/47 and
+L2/L3 110/110 (22 fast, 88 slow, the story included). Key on: L2/L3 110/110, NGAP and PFCP as
+the tests require, the key logged on in every run of the product; L1's box build, run 4 times
+through lab/tests/scenarios/l1.sh while the change was fixed, ended on the final tree with the
+known transfer and transfer-error signatures, guti-test at Line 1786 (item 27's test), and
+dereg-test timed out on the race above.
+
+Commit 2447baf17 on the fork's panic/v2.8.0 branch.
+
+diff --git a/configs/box-test-config.py b/configs/box-test-config.py
+index 68f9eea0d..987b602ff 100644
+--- a/configs/box-test-config.py
++++ b/configs/box-test-config.py
+@@ -15,9 +15,13 @@
+ # down; configs/meson.build lists them): no SCP, the clients point at the NRF, and the test app starts the separate
+ # AUSF, UDM and UDR, because the second box runs only with no NRF.
+ #
++# With BOX_NO_UDM_REGISTRATION=1 in the environment of meson setup, the box section also sets no_udm_registration
++# (notes/adr/0010), to run the suites with the AMF+SMF box not registering with the UDM.
++#
+ # Fails, and so fails the set-up, if the stock config no longer has the expected form.
+ #
+ # Use: box-test-config.py [--keep-nrf] <stock config> <output>
++import os
+ import re
+ import sys
+ 
+@@ -60,6 +64,8 @@ def main(src, dst, keep_nrf):
+         sys.exit(f'{src}: already has a box section')
+ 
+     text += '\n# PANIC: the boxes with technique T2 (notes/adr/0006)\nbox:\n  sbi_in_process: true\n'
++    if os.environ.get('BOX_NO_UDM_REGISTRATION') == '1':
++        text += '  no_udm_registration: true\n'
+ 
+     with open(dst, 'w') as f:
+         f.write(text)
+diff --git a/src/amf/context.h b/src/amf/context.h
+index a812fbdf6..919afc043 100644
+--- a/src/amf/context.h
++++ b/src/amf/context.h
+@@ -176,6 +176,15 @@ typedef struct amf_context_s {
+         bool enabled;
+     } persistence;
+ 
++    /*
++     * PANIC (notes/adr/0010): set by the AMF+SMF box from
++     * box.no_udm_registration. The AMF neither registers with the UDM
++     * (Nudm_UECM_Registration) nor subscribes to its data changes
++     * (Nudm_SDM_Subscribe): Open5GS's UDM never sends the notifications they
++     * are for.
++     */
++    bool no_udm_registration;
++
+ } amf_context_t;
+ 
+ typedef struct amf_gnb_s {
+@@ -758,6 +767,16 @@ struct amf_ue_s {
+         ogs_sbi_client_t *client;
+     } data_change_subscription;
+ 
++    /*
++     * PANIC (notes/adr/0010): with no_udm_registration there is no SDM
++     * subscription, so this marks what it marks otherwise: the AMF has read
++     * the UE's subscription data, and a new registration need not read it
++     * again. Cleared where a deregistration would delete the subscription.
++     */
++    bool udm_data_read;
++#define UDM_DATA_READ(__aMF) \
++    (UDM_SDM_SUBSCRIBED(__aMF) || ((__aMF) && (__aMF)->udm_data_read))
++
+     struct {
+         /*
+          * De-Registered Request
+diff --git a/src/amf/gmm-handler.c b/src/amf/gmm-handler.c
+index 83e2e77db..6f805092f 100644
+--- a/src/amf/gmm-handler.c
++++ b/src/amf/gmm-handler.c
+@@ -944,6 +944,9 @@ int gmm_handle_deregistration_request(amf_ue_t *amf_ue,
+ 
+     if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
+         amf_sess_xact_count(amf_ue) == xact_count) {
++        /* PANIC (notes/adr/0010): the data is read again at the next
++         * registration, as when the subscription is deleted */
++        amf_ue->udm_data_read = false;
+         if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+             r = amf_ue_sbi_discover_and_send(
+                     OpenAPI_service_name_nudm_sdm, NULL,
+@@ -951,6 +954,10 @@ int gmm_handle_deregistration_request(amf_ue_t *amf_ue,
+                     amf_ue, state, NULL);
+             ogs_expect(r == OGS_OK);
+             ogs_assert(r != OGS_ERROR);
++        } else if (amf_self()->no_udm_registration) {
++            r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++            ogs_expect(r == OGS_OK);
++            ogs_assert(r != OGS_ERROR);
+         } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+             r = amf_ue_sbi_discover_and_send(
+                     OpenAPI_service_name_npcf_am_policy_control,
+diff --git a/src/amf/gmm-sm.c b/src/amf/gmm-sm.c
+index 5ce9e8af4..a3647f442 100644
+--- a/src/amf/gmm-sm.c
++++ b/src/amf/gmm-sm.c
+@@ -251,6 +251,9 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
+ 
+             state = AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED;
+ 
++            /* PANIC (notes/adr/0010): the data is read again at the next
++             * registration, as when the subscription is deleted */
++            amf_ue->udm_data_read = false;
+             if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+                 r = amf_ue_sbi_discover_and_send(
+                         OpenAPI_service_name_nudm_sdm, NULL,
+@@ -258,6 +261,10 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
+                         amf_ue, state, NULL);
+                 ogs_expect(r == OGS_OK);
+                 ogs_assert(r != OGS_ERROR);
++            } else if (amf_self()->no_udm_registration) {
++                r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++                ogs_expect(r == OGS_OK);
++                ogs_assert(r != OGS_ERROR);
+             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+                 r = amf_ue_sbi_discover_and_send(
+                     OpenAPI_service_name_npcf_am_policy_control, NULL,
+@@ -1078,6 +1085,9 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
+ 
+             state = AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED;
+ 
++            /* PANIC (notes/adr/0010): the data is read again at the next
++             * registration, as when the subscription is deleted */
++            amf_ue->udm_data_read = false;
+             if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+                 r = amf_ue_sbi_discover_and_send(
+                         OpenAPI_service_name_nudm_sdm, NULL,
+@@ -1085,6 +1095,10 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
+                         amf_ue, state, NULL);
+                 ogs_expect(r == OGS_OK);
+                 ogs_assert(r != OGS_ERROR);
++            } else if (amf_self()->no_udm_registration) {
++                r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++                ogs_expect(r == OGS_OK);
++                ogs_assert(r != OGS_ERROR);
+             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+                 r = amf_ue_sbi_discover_and_send(
+                     OpenAPI_service_name_npcf_am_policy_control, NULL,
+@@ -1812,11 +1826,8 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
+                     /* PANIC: num contexto restaurado não se recriam a
+                      * subscrição no UDM nem a política no PCF (decisão 2 da
+                      * fase 1b: só quando forem precisas, no registo inicial) */
+-                    if (!UDM_SDM_SUBSCRIBED(amf_ue) && !amf_ue->restored) {
+-                        r = amf_ue_sbi_discover_and_send(
+-                                OpenAPI_service_name_nudm_uecm, NULL,
+-                                amf_nudm_uecm_build_registration,
+-                                amf_ue, 0, NULL);
++                    if (!UDM_DATA_READ(amf_ue) && !amf_ue->restored) {
++                        r = amf_ue_sbi_udm_register(amf_ue);
+                         ogs_expect(r == OGS_OK);
+                         ogs_assert(r != OGS_ERROR);
+                         OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
+@@ -2329,6 +2340,22 @@ void gmm_state_authentication(ogs_fsm_t *s, amf_event_t *e)
+             SWITCH(sbi_message->h.resource.component[0])
+             CASE(OGS_SBI_RESOURCE_NAME_UE_AUTHENTICATIONS)
+ 
++                /*
++                 * PANIC (notes/adr/0010): the answer to the authentication
++                 * result's removal of a deregistration that a new
++                 * registration overtook; ignored, as security_mode,
++                 * initial_context_setup and exception do. Its 204 would
++                 * otherwise reject the new registration below. Upstream's
++                 * deregistration reaches the AUSF after the UDM; with
++                 * no_udm_registration it is the chain's first request.
++                 */
++                if (sbi_message->h.method &&
++                    strcmp(sbi_message->h.method,
++                        OGS_SBI_HTTP_METHOD_DELETE) == 0) {
++                    ogs_error("[%s] Ignore SBI message", amf_ue->suci);
++                    break;
++                }
++
+                 if (sbi_message->res_status != OGS_SBI_HTTP_STATUS_CREATED &&
+                     sbi_message->res_status != OGS_SBI_HTTP_STATUS_OK) {
+                     if (sbi_message->res_status ==
+@@ -2744,9 +2771,7 @@ void gmm_state_security_mode(ogs_fsm_t *s, amf_event_t *e)
+             ogs_kdf_nh_gnb(amf_ue->kamf, amf_ue->kgnb, amf_ue->nh);
+             amf_ue->nhcc = 1;
+ 
+-            r = amf_ue_sbi_discover_and_send(
+-                    OpenAPI_service_name_nudm_uecm, NULL,
+-                    amf_nudm_uecm_build_registration, amf_ue, 0, NULL);
++            r = amf_ue_sbi_udm_register(amf_ue);
+             ogs_expect(r == OGS_OK);
+             ogs_assert(r != OGS_ERROR);
+ 
+@@ -2902,9 +2927,7 @@ void gmm_state_security_mode(ogs_fsm_t *s, amf_event_t *e)
+                     ogs_kdf_nh_gnb(amf_ue->kamf, amf_ue->kgnb, amf_ue->nh);
+                     amf_ue->nhcc = 1;
+ 
+-                    r = amf_ue_sbi_discover_and_send(
+-                            OpenAPI_service_name_nudm_uecm, NULL,
+-                            amf_nudm_uecm_build_registration, amf_ue, 0, NULL);
++                    r = amf_ue_sbi_udm_register(amf_ue);
+                     ogs_expect(r == OGS_OK);
+                     ogs_assert(r != OGS_ERROR);
+ 
+@@ -2935,6 +2958,21 @@ void gmm_state_security_mode(ogs_fsm_t *s, amf_event_t *e)
+             END
+             break;
+ 
++        case OpenAPI_service_name_npcf_am_policy_control:
++            /*
++             * PANIC (notes/adr/0010): the answer to the AM policy deletion of
++             * a deregistration that a new registration overtook, as in
++             * gmm_state_initial_context_setup
++             */
++            SWITCH(sbi_message->h.method)
++            CASE(OGS_SBI_HTTP_METHOD_DELETE)
++                ogs_error("[%s] Ignore SBI message", amf_ue->supi);
++                break;
++            DEFAULT
++                ogs_error("Unknown method [%s]", sbi_message->h.method);
++                ogs_assert_if_reached();
++            END
++            break;
+         default:
+             ogs_error("Invalid service name [%s]", sbi_message->h.service.name);
+             ogs_assert_if_reached();
+@@ -3215,6 +3253,20 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
+                         OGS_FSM_TRAN(s, &gmm_state_registered);
+                     break;
+ 
++                CASE(OGS_SBI_HTTP_METHOD_DELETE)
++                    /*
++                     * PANIC (notes/adr/0010): the answer to the AM policy
++                     * deletion of a deregistration that a new registration
++                     * overtook; ignored, as in gmm_state_authentication.
++                     * Upstream's deregistration deletes the SDM subscription
++                     * first, and every state ignores that late answer (issue
++                     * #4209); with no subscription (no_udm_registration, or a
++                     * restored context) the PCF's is the first, and this state
++                     * aborted on it. A new association, if any, replaces it.
++                     */
++                    ogs_error("[%s] Ignore SBI message", amf_ue->supi);
++                    break;
++
+                 DEFAULT
+                     ogs_error("Unknown method [%s]", sbi_message->h.method);
+                     ogs_assert_if_reached();
+@@ -3879,6 +3931,20 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
+                     ogs_error("[%s] Ignore SBI message", amf_ue->suci);
+                     break;
+ 
++                CASE(OGS_SBI_HTTP_METHOD_DELETE)
++                    /*
++                     * PANIC (notes/adr/0010): the answer to the AM policy
++                     * deletion of a deregistration that a new registration
++                     * overtook; ignored, as in gmm_state_authentication.
++                     * Upstream's deregistration deletes the SDM subscription
++                     * first, and every state ignores that late answer (issue
++                     * #4209); with no subscription (no_udm_registration, or a
++                     * restored context) the PCF's is the first, and this state
++                     * aborted on it. A new association, if any, replaces it.
++                     */
++                    ogs_error("[%s] Ignore SBI message", amf_ue->supi);
++                    break;
++
+                 DEFAULT
+                     ogs_error("Unknown method [%s]", sbi_message->h.method);
+                     ogs_assert_if_reached();
+diff --git a/src/amf/namf-handler.c b/src/amf/namf-handler.c
+index 0a47f2c75..aa22cab4f 100644
+--- a/src/amf/namf-handler.c
++++ b/src/amf/namf-handler.c
+@@ -747,6 +747,9 @@ int amf_namf_callback_handle_dereg_notify(
+         ogs_assert_if_reached();
+     }
+ 
++    /* PANIC (notes/adr/0010): the data is read again at the next
++     * registration, as when the subscription is deleted */
++    amf_ue->udm_data_read = false;
+     if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+         r = amf_ue_sbi_discover_and_send(
+                 OpenAPI_service_name_nudm_sdm, NULL,
+@@ -754,6 +757,10 @@ int amf_namf_callback_handle_dereg_notify(
+                 amf_ue, state, NULL);
+         ogs_expect(r == OGS_OK);
+         ogs_assert(r != OGS_ERROR);
++    } else if (amf_self()->no_udm_registration) {
++        r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++        ogs_expect(r == OGS_OK);
++        ogs_assert(r != OGS_ERROR);
+     } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+         r = amf_ue_sbi_discover_and_send(
+                 OpenAPI_service_name_npcf_am_policy_control,
+@@ -1099,6 +1106,9 @@ int amf_namf_callback_handle_sdm_data_change_notify(
+ 
+             state = AMF_NETWORK_INITIATED_EXPLICIT_DE_REGISTERED;
+ 
++            /* PANIC (notes/adr/0010): the data is read again at the next
++             * registration, as when the subscription is deleted */
++            amf_ue->udm_data_read = false;
+             if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+                 r = amf_ue_sbi_discover_and_send(
+                         OpenAPI_service_name_nudm_sdm, NULL,
+@@ -1106,6 +1116,10 @@ int amf_namf_callback_handle_sdm_data_change_notify(
+                         amf_ue, state, NULL);
+                 ogs_expect(r == OGS_OK);
+                 ogs_assert(r != OGS_ERROR);
++            } else if (amf_self()->no_udm_registration) {
++                r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++                ogs_expect(r == OGS_OK);
++                ogs_assert(r != OGS_ERROR);
+             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+                 r = amf_ue_sbi_discover_and_send(
+                         OpenAPI_service_name_npcf_am_policy_control,
+diff --git a/src/amf/nsmf-handler.c b/src/amf/nsmf-handler.c
+index 03781f911..e8183fea0 100644
+--- a/src/amf/nsmf-handler.c
++++ b/src/amf/nsmf-handler.c
+@@ -1277,6 +1277,9 @@ int amf_nsmf_pdusession_handle_release_sm_context(
+                      * 5. UEContextReleaseCommand
+                      * 6. UEContextReleaseComplete
+                      */
++                    /* PANIC (notes/adr/0010): the data is read again at the next
++                     * registration, as when the subscription is deleted */
++                    amf_ue->udm_data_read = false;
+                     if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+                         ogs_info("[%s] UDM_SDM_SUCSCRIBED "
+                                 "in de_registered",
+@@ -1287,6 +1290,10 @@ int amf_nsmf_pdusession_handle_release_sm_context(
+                                 amf_ue, state, NULL);
+                         ogs_expect(r == OGS_OK);
+                         ogs_assert(r != OGS_ERROR);
++                    } else if (amf_self()->no_udm_registration) {
++                        r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++                        ogs_expect(r == OGS_OK);
++                        ogs_assert(r != OGS_ERROR);
+                     } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+                         ogs_info("[%s] PCF_AM_POLICY_ASSOCIATED "
+                                 "in de_registered", amf_ue->supi);
+@@ -1354,6 +1361,9 @@ int amf_nsmf_pdusession_handle_release_sm_context(
+                      * 6. UEContextReleaseCommand
+                      * 7. UEContextReleaseComplete
+                      */
++                    /* PANIC (notes/adr/0010): the data is read again at the next
++                     * registration, as when the subscription is deleted */
++                    amf_ue->udm_data_read = false;
+                     if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+                         r = amf_ue_sbi_discover_and_send(
+                                 OpenAPI_service_name_nudm_sdm, NULL,
+@@ -1361,6 +1371,10 @@ int amf_nsmf_pdusession_handle_release_sm_context(
+                                 amf_ue, state, NULL);
+                         ogs_expect(r == OGS_OK);
+                         ogs_assert(r != OGS_ERROR);
++                    } else if (amf_self()->no_udm_registration) {
++                        r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++                        ogs_expect(r == OGS_OK);
++                        ogs_assert(r != OGS_ERROR);
+                     } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+                         r = amf_ue_sbi_discover_and_send(
+                                 OpenAPI_service_name_npcf_am_policy_control,
+@@ -1392,6 +1406,9 @@ int amf_nsmf_pdusession_handle_release_sm_context(
+                      * 6. UEContextReleaseCommand
+                      * 7. UEContextReleaseComplete
+                      */
++                    /* PANIC (notes/adr/0010): the data is read again at the next
++                     * registration, as when the subscription is deleted */
++                    amf_ue->udm_data_read = false;
+                     if (UDM_SDM_SUBSCRIBED(amf_ue)) {
+                         r = amf_ue_sbi_discover_and_send(
+                                 OpenAPI_service_name_nudm_sdm, NULL,
+@@ -1399,6 +1416,10 @@ int amf_nsmf_pdusession_handle_release_sm_context(
+                                 amf_ue, state, NULL);
+                         ogs_expect(r == OGS_OK);
+                         ogs_assert(r != OGS_ERROR);
++                    } else if (amf_self()->no_udm_registration) {
++                        r = amf_ue_sbi_udm_deregistered(amf_ue, state);
++                        ogs_expect(r == OGS_OK);
++                        ogs_assert(r != OGS_ERROR);
+                     } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
+                         r = amf_ue_sbi_discover_and_send(
+                                 OpenAPI_service_name_npcf_am_policy_control,
+diff --git a/src/amf/nudm-handler.c b/src/amf/nudm-handler.c
+index 30e9a7f45..359fe9017 100644
+--- a/src/amf/nudm-handler.c
++++ b/src/amf/nudm-handler.c
+@@ -313,8 +313,13 @@ int amf_nudm_sdm_handle_provisioned(
+          * caso que numa SNPN com um único AMF não existe.
+          *
+          * Continua-se diretamente com o que o tratamento da resposta faria.
++         *
++         * PANIC (notes/adr/0010): with no_udm_registration, no SDM
++         * subscription either: the data has been read, on to the AM policy.
+          */
+-        if (UDM_SDM_SUBSCRIBED(amf_ue)) {
++        if (amf_self()->no_udm_registration)
++            amf_ue->udm_data_read = true;
++        if (UDM_DATA_READ(amf_ue)) {
+             r = amf_ue_sbi_discover_and_send(
+                     OpenAPI_service_name_npcf_am_policy_control, NULL,
+                     amf_npcf_am_policy_control_build_create,
+@@ -333,7 +338,10 @@ int amf_nudm_sdm_handle_provisioned(
+         break;
+ 
+     CASE(OGS_SBI_RESOURCE_NAME_UE_CONTEXT_IN_SMF_DATA)
+-        if (UDM_SDM_SUBSCRIBED(amf_ue)) {
++        /* PANIC (notes/adr/0010): as for smf-select-data above */
++        if (amf_self()->no_udm_registration)
++            amf_ue->udm_data_read = true;
++        if (UDM_DATA_READ(amf_ue)) {
+             /* we already have a SDM subscription to UDM; continue without
+              * subscribing again */
+             r = amf_ue_sbi_discover_and_send(
+diff --git a/src/amf/sbi-path.c b/src/amf/sbi-path.c
+index 23d289507..a45792a32 100644
+--- a/src/amf/sbi-path.c
++++ b/src/amf/sbi-path.c
+@@ -155,6 +155,88 @@ int amf_ue_sbi_discover_and_send(
+     return OGS_OK;
+ }
+ 
++/*
++ * PANIC (notes/adr/0010): the AMF's registration with the UDM, which starts
++ * the reading of the UE's subscription data. With no_udm_registration the AMF
++ * skips it and asks for am-data, as the registration's answer would
++ * (gmm_state_initial_context_setup); for a service request, whose answer
++ * gmm_state_registered only ignores, it sends nothing.
++ */
++int amf_ue_sbi_udm_register(amf_ue_t *amf_ue)
++{
++    ogs_assert(amf_ue);
++
++    if (!amf_self()->no_udm_registration)
++        return amf_ue_sbi_discover_and_send(
++                OpenAPI_service_name_nudm_uecm, NULL,
++                amf_nudm_uecm_build_registration, amf_ue, 0, NULL);
++
++    if (amf_ue->nas.message_type != OGS_NAS_5GS_REGISTRATION_REQUEST)
++        return OGS_OK;
++
++    return amf_ue_sbi_discover_and_send(
++            OpenAPI_service_name_nudm_sdm, NULL,
++            amf_nudm_sdm_build_get, amf_ue, 0,
++            (char *)OGS_SBI_RESOURCE_NAME_AM_DATA);
++}
++
++/*
++ * PANIC (notes/adr/0010): with no_udm_registration a deregistration has no
++ * SDM subscription to delete and no UECM registration to remove. It goes on
++ * as the UECM deregistration's answer would (gmm_state_de_registered,
++ * gmm_state_registered): the authentication result's removal at the AUSF,
++ * whose answer carries the chain on as before; with none, for a deregistration
++ * by the UE the AM policy's deletion or the Deregistration Accept, and for one
++ * by the network the sessions' release and then the AM policy's deletion.
++ */
++int amf_ue_sbi_udm_deregistered(amf_ue_t *amf_ue, int state)
++{
++    int xact_count;
++    amf_nsmf_pdusession_sm_context_param_t param;
++
++    ogs_assert(amf_ue);
++
++    if (CHECK_5G_AKA_CONFIRMATION(amf_ue))
++        return amf_ue_sbi_discover_and_send(
++                OpenAPI_service_name_nausf_auth, NULL,
++                amf_nausf_auth_build_authenticate_delete,
++                amf_ue, state, NULL);
++
++    if (state == AMF_RELEASE_SM_CONTEXT_NO_STATE ||
++        state == AMF_UE_INITIATED_DE_REGISTERED) {
++        if (PCF_AM_POLICY_ASSOCIATED(amf_ue))
++            return amf_ue_sbi_discover_and_send(
++                    OpenAPI_service_name_npcf_am_policy_control, NULL,
++                    amf_npcf_am_policy_control_build_delete,
++                    amf_ue, state, NULL);
++        return nas_5gs_send_de_registration_accept(amf_ue);
++    }
++
++    if (state == AMF_NETWORK_INITIATED_IMPLICIT_DE_REGISTERED ||
++        state == AMF_NETWORK_INITIATED_EXPLICIT_DE_REGISTERED) {
++        xact_count = amf_sess_xact_count(amf_ue);
++
++        memset(&param, 0, sizeof(param));
++        param.ue_location = true;
++        param.ue_timezone = true;
++
++        amf_sbi_send_release_all_sessions(NULL, amf_ue, state, &param);
++
++        if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
++            amf_sess_xact_count(amf_ue) == xact_count &&
++            PCF_AM_POLICY_ASSOCIATED(amf_ue))
++            return amf_ue_sbi_discover_and_send(
++                    OpenAPI_service_name_npcf_am_policy_control, NULL,
++                    amf_npcf_am_policy_control_build_delete,
++                    amf_ue, state, NULL);
++        return OGS_OK;
++    }
++
++    ogs_fatal("[%s] Invalid state [%d]", amf_ue->supi, state);
++    ogs_assert_if_reached();
++    return OGS_ERROR;
++}
++
+ static void amf_sbi_xact_ctx_free(void *data)
+ {
+     ogs_free(data);
+diff --git a/src/amf/sbi-path.h b/src/amf/sbi-path.h
+index ce9d42dcf..26ef40881 100644
+--- a/src/amf/sbi-path.h
++++ b/src/amf/sbi-path.h
+@@ -89,6 +89,10 @@ int amf_ue_sbi_discover_and_send(
+         ogs_sbi_discovery_option_t *discovery_option,
+         ogs_sbi_request_t *(*build)(amf_ue_t *amf_ue, void *data),
+         amf_ue_t *amf_ue, int state, void *data);
++/* PANIC (notes/adr/0010): the UDM registration, or what follows it */
++int amf_ue_sbi_udm_register(amf_ue_t *amf_ue);
++/* PANIC (notes/adr/0010): what follows the UDM deregistration */
++int amf_ue_sbi_udm_deregistered(amf_ue_t *amf_ue, int state);
+ int amf_sess_sbi_discover_and_send(
+         OpenAPI_service_name_e service_name,
+         ogs_sbi_discovery_option_t *discovery_option,
+diff --git a/src/box/amf-smf.c b/src/box/amf-smf.c
+index 411afd4bb..cbefc673b 100644
+--- a/src/box/amf-smf.c
++++ b/src/box/amf-smf.c
+@@ -96,6 +96,12 @@ int app_initialize(const char *const argv[])
+     rv = smf_part_config();
+     if (rv != OGS_OK) return rv;
+ 
++    /* PANIC (notes/adr/0010): the parts read it from their own context */
++    amf_self()->no_udm_registration = smf_self()->no_udm_registration =
++        box_no_udm_registration();
++    if (amf_self()->no_udm_registration)
++        ogs_info("UDM registrations and SDM subscriptions: off");
++
+     if (uses_db()) {
+         if (!ogs_app()->db_uri) {
+             ogs_error("persistence.enabled needs db_uri");
+diff --git a/src/box/box.c b/src/box/box.c
+index 1f9e7847a..84cb50400 100644
+--- a/src/box/box.c
++++ b/src/box/box.c
+@@ -170,12 +170,21 @@ void box_warn_ignored_keys(const char *section)
+     }
+ }
+ 
+-bool box_sbi_in_process(void)
++/*
++ * The value of box.<name> in the YAML, false when absent. Only
++ * box_sbi_in_process(), which every box calls once, warns about unknown keys.
++ */
++static bool box_flag(const char *name, bool warn_unknown)
+ {
++    static const char *const box_keys[] = {
++        "sbi_in_process", "no_udm_registration",
++    };
+     yaml_document_t *document = ogs_app()->document;
+     ogs_yaml_iter_t root_iter, box_iter;
+-    bool enabled = false;
++    bool enabled = false, known;
++    size_t i;
+ 
++    ogs_assert(name);
+     ogs_assert(document);
+ 
+     ogs_yaml_iter_init(&root_iter, document);
+@@ -189,9 +198,13 @@ bool box_sbi_in_process(void)
+         while (ogs_yaml_iter_next(&box_iter)) {
+             const char *box_key = ogs_yaml_iter_key(&box_iter);
+             ogs_assert(box_key);
+-            if (!strcmp(box_key, "sbi_in_process"))
++            if (!strcmp(box_key, name))
+                 enabled = ogs_yaml_iter_bool(&box_iter);
+-            else
++            known = false;
++            for (i = 0; i < OGS_ARRAY_SIZE(box_keys); i++)
++                if (!strcmp(box_key, box_keys[i]))
++                    known = true;
++            if (!known && warn_unknown)
+                 ogs_warn("unknown key `%s`", box_key);
+         }
+     }
+@@ -199,6 +212,16 @@ bool box_sbi_in_process(void)
+     return enabled;
+ }
+ 
++bool box_sbi_in_process(void)
++{
++    return box_flag("sbi_in_process", true);
++}
++
++bool box_no_udm_registration(void)
++{
++    return box_flag("no_udm_registration", false);
++}
++
+ void box_self_client(void)
+ {
+     ogs_sbi_client_t *client = NULL;
+diff --git a/src/box/box.h b/src/box/box.h
+index ca1fef6fc..6c6e4c714 100644
+--- a/src/box/box.h
++++ b/src/box/box.h
+@@ -39,6 +39,12 @@ void box_warn_ignored_keys(const char *section);
+ /* box.sbi_in_process in the YAML: technique T2 instead of T1 (notes/adr/0004) */
+ bool box_sbi_in_process(void);
+ 
++/*
++ * box.no_udm_registration in the YAML: the AMF+SMF box neither registers with
++ * the UDM nor subscribes to its data changes (notes/adr/0010)
++ */
++bool box_no_udm_registration(void);
++
+ /*
+  * Gives self a client, after the SBI open: the parts reach each other at the
+  * box's own address, so through this client. With box.sbi_in_process, it
+diff --git a/src/smf/context.h b/src/smf/context.h
+index d40ab551d..66b434eb3 100644
+--- a/src/smf/context.h
++++ b/src/smf/context.h
+@@ -174,6 +174,15 @@ typedef struct smf_context_s {
+         bool enabled;
+     } persistence;
+ 
++    /*
++     * PANIC (notes/adr/0010): set by the AMF+SMF box from
++     * box.no_udm_registration. The SMF neither registers with the UDM
++     * (Nudm_UECM_Registration) nor subscribes to its data changes
++     * (Nudm_SDM_Subscribe): Open5GS's UDM never sends the notifications they
++     * are for.
++     */
++    bool no_udm_registration;
++
+     /* PANIC: the SMF's own NF instance inside a box; NULL means self */
+     ogs_sbi_nf_instance_t *nf_instance;
+ 
+diff --git a/src/smf/event.c b/src/smf/event.c
+index a60bc4227..544dfce91 100644
+--- a/src/smf/event.c
++++ b/src/smf/event.c
+@@ -79,6 +79,8 @@ const char *smf_event_get_name(smf_event_t *e)
+ 
+     case SMF_EVT_SESSION_RELEASE:
+         return "SMF_EVT_SESSION_RELEASE";
++    case SMF_EVT_UECM_SKIPPED:
++        return "SMF_EVT_UECM_SKIPPED";
+ 
+     default:
+        break;
+diff --git a/src/smf/event.h b/src/smf/event.h
+index e1fc16ff7..75415af33 100644
+--- a/src/smf/event.h
++++ b/src/smf/event.h
+@@ -65,6 +65,9 @@ typedef enum {
+ 
+     SMF_EVT_SESSION_RELEASE,
+ 
++    /* PANIC (notes/adr/0010): no UDM registration, its follow-up */
++    SMF_EVT_UECM_SKIPPED,
++
+     SMF_EVT_TOP,
+ 
+ } smf_event_e;
+diff --git a/src/smf/gsm-sm.c b/src/smf/gsm-sm.c
+index 816543c7d..0a2d65649 100644
+--- a/src/smf/gsm-sm.c
++++ b/src/smf/gsm-sm.c
+@@ -867,12 +867,10 @@ void smf_gsm_state_wait_pfcp_establishment(ogs_fsm_t *s, smf_event_t *e)
+                     ogs_expect(r == OGS_OK);
+                     ogs_assert(r != OGS_ERROR);
+                 } else if (HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
+-                    r = smf_sbi_discover_and_send(
+-                            OpenAPI_service_name_nudm_uecm, NULL,
++                    r = smf_sbi_send_uecm(
+                             smf_nudm_uecm_build_registration,
+                             sess, stream,
+-                            SMF_UECM_STATE_REGISTERED_HR,
+-                            NULL);
++                            SMF_UECM_STATE_REGISTERED_HR);
+                     ogs_expect(r == OGS_OK);
+                     ogs_assert(r != OGS_ERROR);
+                 } else {
+diff --git a/src/smf/local-path.c b/src/smf/local-path.c
+index ee13b3045..9dac055ff 100644
+--- a/src/smf/local-path.c
++++ b/src/smf/local-path.c
+@@ -54,3 +54,38 @@ void smf_trigger_session_release(smf_sess_t *sess,
+         ogs_event_free(e);
+     }
+ }
++
++/*
++ * PANIC (notes/adr/0010): with no_udm_registration the SMF does not register
++ * with the UDM nor deregister. What the UDM's answer would start runs on the
++ * next turn of the loop, as the answer would: running it here could free the
++ * session under a caller that still uses it (SMF_SESS_CLEAR).
++ */
++void smf_trigger_uecm_skipped(smf_sess_t *sess,
++    ogs_sbi_stream_t *stream, int state)
++{
++    int rv;
++    smf_event_t *e;
++    ogs_pool_id_t sid;
++
++    ogs_assert(sess);
++
++    e = smf_event_new(SMF_EVT_UECM_SKIPPED);
++    ogs_assert(e);
++
++    e->sess_id = sess->id;
++    e->h.sbi.state = state;
++
++    if (stream) {
++        sid = ogs_sbi_id_from_stream(stream);
++        ogs_assert(sid >= OGS_MIN_POOL_ID &&
++                   sid <= OGS_MAX_POOL_ID);
++        e->h.sbi.data = OGS_UINT_TO_POINTER(sid);
++    }
++
++    rv = ogs_queue_push(ogs_app()->queue, e);
++    if (rv != OGS_OK) {
++        ogs_error("ogs_queue_push failed:%d", rv);
++        ogs_event_free(e);
++    }
++}
+diff --git a/src/smf/local-path.h b/src/smf/local-path.h
+index f3412c937..463475109 100644
+--- a/src/smf/local-path.h
++++ b/src/smf/local-path.h
+@@ -29,6 +29,10 @@ extern "C" {
+ void smf_trigger_session_release(smf_sess_t *sess,
+     ogs_sbi_stream_t *stream, int pfcp_trigger);
+ 
++/* PANIC (notes/adr/0010): the follow-up of a UDM registration not sent */
++void smf_trigger_uecm_skipped(smf_sess_t *sess,
++    ogs_sbi_stream_t *stream, int state);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/smf/n4-handler.c b/src/smf/n4-handler.c
+index 6b949b154..6ea82b290 100644
+--- a/src/smf/n4-handler.c
++++ b/src/smf/n4-handler.c
+@@ -837,10 +837,9 @@ void smf_5gc_n4_handle_session_modification_response(
+                 else
+                     ogs_error("Stream has already been removed");
+             } else {
+-                r = smf_sbi_discover_and_send(
+-                        OpenAPI_service_name_nudm_uecm, NULL,
++                r = smf_sbi_send_uecm(
+                         smf_nudm_uecm_build_registration,
+-                        sess, stream, SMF_UECM_STATE_REGISTERED, NULL);
++                        sess, stream, SMF_UECM_STATE_REGISTERED);
+                 ogs_expect(r == OGS_OK);
+                 ogs_assert(r != OGS_ERROR);
+             }
+diff --git a/src/smf/nudm-handler.c b/src/smf/nudm-handler.c
+index f1325414c..967c81f89 100644
+--- a/src/smf/nudm-handler.c
++++ b/src/smf/nudm-handler.c
+@@ -20,6 +20,31 @@
+ #include "nudm-handler.h"
+ #include "sbi-path.h"
+ 
++/*
++ * What follows the SDM subscription's answer, moved here unchanged from
++ * smf_nudm_sdm_handle_subscription(). PANIC (notes/adr/0010): with
++ * no_udm_registration it follows sm-data directly.
++ */
++static void sdm_subscribed(smf_sess_t *sess, ogs_sbi_stream_t *stream)
++{
++    int r;
++
++    /*********************************************************************
++     * If NOT Home-Routed Roaming,
++     * Send HTTP_STATUS_CREATED(/nsmf-pdusession/v1/sm-context) to the AMF
++     *********************************************************************/
++    if (!HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
++        smf_sbi_send_sm_context_created_data(sess, stream);
++        stream = NULL;
++    }
++
++    r = smf_sbi_discover_and_send(
++            OpenAPI_service_name_npcf_smpolicycontrol, NULL,
++            smf_npcf_smpolicycontrol_build_create, sess, stream, 0, NULL);
++    ogs_expect(r == OGS_OK);
++    ogs_assert(r != OGS_ERROR);
++}
++
+ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
+         ogs_sbi_message_t *recvmsg)
+ {
+@@ -369,6 +394,11 @@ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
+ 
+     ogs_assert(cause_value == OGS_PFCP_CAUSE_REQUEST_ACCEPTED);
+ 
++    /* PANIC (notes/adr/0010): no SDM subscription */
++    if (smf_self()->no_udm_registration) {
++        sdm_subscribed(sess, stream);
++        return true;
++    }
+ 
+     r = smf_sbi_discover_and_send(OpenAPI_service_name_nudm_sdm, NULL,
+             smf_nudm_sdm_build_subscription, sess, stream, 0,
+@@ -393,7 +423,6 @@ cleanup:
+ bool smf_nudm_sdm_handle_subscription(smf_sess_t *sess, ogs_sbi_stream_t *stream,
+         ogs_sbi_message_t *recvmsg)
+ {
+-    int r;
+     int rv;
+     char *strerror = NULL;
+     smf_ue_t *smf_ue;
+@@ -473,21 +502,7 @@ bool smf_nudm_sdm_handle_subscription(smf_sess_t *sess, ogs_sbi_stream_t *stream
+ 
+     ogs_sbi_header_free(&header);
+ 
+-
+-    /*********************************************************************
+-     * If NOT Home-Routed Roaming,
+-     * Send HTTP_STATUS_CREATED(/nsmf-pdusession/v1/sm-context) to the AMF
+-     *********************************************************************/
+-    if (!HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
+-        smf_sbi_send_sm_context_created_data(sess, stream);
+-        stream = NULL;
+-    }
+-
+-    r = smf_sbi_discover_and_send(
+-            OpenAPI_service_name_npcf_smpolicycontrol, NULL,
+-            smf_npcf_smpolicycontrol_build_create, sess, stream, 0, NULL);
+-    ogs_expect(r == OGS_OK);
+-    ogs_assert(r != OGS_ERROR);
++    sdm_subscribed(sess, stream);
+ 
+     return true;
+ 
+diff --git a/src/smf/sbi-path.c b/src/smf/sbi-path.c
+index 223827e1f..f1f1cfc27 100644
+--- a/src/smf/sbi-path.c
++++ b/src/smf/sbi-path.c
+@@ -20,6 +20,7 @@
+ #include "context.h"
+ #include "ngap-path.h"
+ #include "sbi-path.h"
++#include "local-path.h"
+ 
+ /* PANIC: what the SMF advertises, on self or on its local instance in a box */
+ void smf_sbi_build_profile(ogs_sbi_nf_instance_t *nf_instance)
+@@ -867,6 +868,28 @@ static int client_notify_cb(
+     return OGS_OK;
+ }
+ 
++/*
++ * PANIC (notes/adr/0010): the SMF's registration with the UDM and its
++ * deregistration. With no_udm_registration neither is sent: the SMF has no
++ * registration to undo, and smf_trigger_uecm_skipped() runs what the answer
++ * would start.
++ */
++int smf_sbi_send_uecm(
++        ogs_sbi_request_t *(*build)(smf_sess_t *sess, void *data),
++        smf_sess_t *sess, ogs_sbi_stream_t *stream, int state)
++{
++    ogs_assert(sess);
++    ogs_assert(state);
++
++    if (!smf_self()->no_udm_registration)
++        return smf_sbi_discover_and_send(
++                OpenAPI_service_name_nudm_uecm, NULL, build,
++                sess, stream, state, NULL);
++
++    smf_trigger_uecm_skipped(sess, stream, state);
++    return OGS_OK;
++}
++
+ int smf_sbi_cleanup_session(
+     smf_sess_t              *sess,
+     ogs_sbi_stream_t        *stream,
+@@ -905,13 +928,13 @@ int smf_sbi_cleanup_session(
+             ogs_expect(r == OGS_OK);
+             ogs_assert(r != OGS_ERROR);
+         } else {
+-            ogs_error("[%s:%d] No UDM Subscription. Forcibly remove SESSION",
+-                    smf_ue->supi, sess->psi);
+-            r = smf_sbi_discover_and_send(
+-                OpenAPI_service_name_nudm_uecm,
+-                NULL,
++            /* PANIC (notes/adr/0010): no subscription is expected then */
++            if (!smf_self()->no_udm_registration)
++                ogs_error("[%s:%d] No UDM Subscription. "
++                        "Forcibly remove SESSION", smf_ue->supi, sess->psi);
++            r = smf_sbi_send_uecm(
+                 smf_nudm_uecm_build_deregistration,
+-                sess, stream, state, NULL);
++                sess, stream, state);
+             ogs_expect(r == OGS_OK);
+             ogs_assert(r != OGS_ERROR);
+         }
+@@ -927,24 +950,22 @@ int smf_sbi_cleanup_session(
+             ogs_expect(r == OGS_OK);
+             ogs_assert(r != OGS_ERROR);
+         } else {
+-            ogs_error("[%s:%d] No UDM Subscription. Forcibly remove SESSION",
+-                    smf_ue->supi, sess->psi);
+-            r = smf_sbi_discover_and_send(
+-                OpenAPI_service_name_nudm_uecm,
+-                NULL,
++            /* PANIC (notes/adr/0010): no subscription is expected then */
++            if (!smf_self()->no_udm_registration)
++                ogs_error("[%s:%d] No UDM Subscription. "
++                        "Forcibly remove SESSION", smf_ue->supi, sess->psi);
++            r = smf_sbi_send_uecm(
+                 smf_nudm_uecm_build_deregistration,
+-                sess, stream, state, NULL);
++                sess, stream, state);
+             ogs_expect(r == OGS_OK);
+             ogs_assert(r != OGS_ERROR);
+         }
+         break;
+ 
+     case SMF_SBI_CLEANUP_MODE_CONTEXT_ONLY:
+-        r = smf_sbi_discover_and_send(
+-            OpenAPI_service_name_nudm_uecm,
+-            NULL,
++        r = smf_sbi_send_uecm(
+             smf_nudm_uecm_build_deregistration,
+-            sess, stream, state, NULL);
++            sess, stream, state);
+         ogs_expect(r == OGS_OK);
+         ogs_assert(r != OGS_ERROR);
+         break;
+diff --git a/src/smf/sbi-path.h b/src/smf/sbi-path.h
+index 2302b3007..89e0d4cdf 100644
+--- a/src/smf/sbi-path.h
++++ b/src/smf/sbi-path.h
+@@ -109,6 +109,12 @@ int smf_sbi_discover_and_send(
+         ogs_sbi_request_t *(*build)(smf_sess_t *sess, void *data),
+         smf_sess_t *sess, ogs_sbi_stream_t *stream, int state, void *data);
+ 
++/* PANIC (notes/adr/0010): a UECM request to the UDM, unless
++ * no_udm_registration, which runs its follow-up without it */
++int smf_sbi_send_uecm(
++        ogs_sbi_request_t *(*build)(smf_sess_t *sess, void *data),
++        smf_sess_t *sess, ogs_sbi_stream_t *stream, int state);
++
+ /**
+  * Return true if the PDU session anchor SMF is in the HPLMN
+  * (Home-Routed Roaming, HR)
+diff --git a/src/smf/smf-sm.c b/src/smf/smf-sm.c
+index 6b035de16..17e7b6bc4 100644
+--- a/src/smf/smf-sm.c
++++ b/src/smf/smf-sm.c
+@@ -49,6 +49,192 @@ void smf_state_final(ogs_fsm_t *s, smf_event_t *e)
+     ogs_assert(s);
+ }
+ 
++/*
++ * PANIC (notes/adr/0010): what follows the SMF's registration with the UDM,
++ * or its deregistration, once the UDM has answered; with no_udm_registration
++ * the SMF does not ask and SMF_EVT_UECM_SKIPPED runs it instead. Moved here
++ * unchanged from the nudm-uecm answer below.
++ */
++static void uecm_done(smf_sess_t *sess, ogs_sbi_stream_t *stream, int state)
++{
++    if (state == SMF_UECM_STATE_REGISTERED ||
++        state == SMF_UECM_STATE_REGISTERED_HR)
++        sess->udm_registered = true;
++
++    if (state == SMF_UECM_STATE_REGISTERED) {
++        if (stream)
++            ogs_assert(true ==
++                    ogs_sbi_send_http_status_no_content(stream));
++        else
++            ogs_error("Stream has already been removed");
++
++        smf_metrics_inst_by_slice_add(
++                &sess->serving_plmn_id, &sess->s_nssai,
++                SMF_METR_CTR_SM_PDUSESSIONCREATIONSUCC, 1);
++    } else if (state == SMF_UECM_STATE_REGISTERED_HR) {
++        if (stream)
++            smf_sbi_send_pdu_session_created_data(sess, stream);
++        else
++            ogs_error("Stream has already been removed");
++
++        smf_metrics_inst_by_slice_add(
++                &sess->serving_plmn_id, &sess->s_nssai,
++                SMF_METR_CTR_SM_PDUSESSIONCREATIONSUCC, 1);
++
++/*
++ * Non-roaming/LBO: start network-triggered PDU Session Modification at step 11
++ * after N1N2 transfer (Establishment Accept) and N2/N4 context sync, ensuring
++ * the session is active on UE, RAN, and SMF before applying QoS updates.
++ *
++ * Home-Routed Roaming: trigger PDU Session Modification at step 13
++ * immediately after H-SMF’s CreateSMContext response and H-UPF N4 setup
++ * to apply QoS updates without waiting for V-SMF or RAN setup.
++ */
++        smf_qos_flow_binding(sess);
++
++    } else if (state == SMF_UECM_STATE_DEREG_BY_AMF) {
++/*
++ * Handle deregistration states SMF_UECM_STATE_DEREG_BY_AMF and
++ * SMF_UECM_STATE_DEREG_BY_N1N2: context has been removed by AMF or
++ * by NAS (N1/N2) procedures, respectively.
++ *
++ * In 3GPP TS 23.501, two related flows must be coordinated:
++ *  - PDU Session Release: Figure 4.3.4.2-1, steps 11 to 15
++ *  - PDU Session Establishment: Figure 4.3.2.2.1-1, steps 16a to 16c
++ *
++ * Normally, step 11 (SMContextStatusNotify) informs the AMF that the SM
++ * Context has been released, and SMF would then delete the session state.
++ * However, if the AMF triggers a release while a new establishment is still
++ * underway (the PFCP Modification and NAS Registration in steps 16a–16c),
++ * deleting the context too early causes those procedures to fail.
++ *
++ * To avoid this race, we defer step 11 until after steps 12–15 complete:
++ * subscription termination, policy cleanup, and UDM deregistration. This
++ * delay allows both the old (released) context and the new (establishing)
++ * context to coexist in SMF, so that PFCP and NAS messages can still find
++ * the correct context. Only once all cleanup is done do we invoke the
++ * SMContextStatusNotify and remove the session state.
++ *
++ * This ensures:
++ *  - PFCP Modification (step 16a) still locates its context
++ *  - NAS Registration (steps 16b–16c) can finish successfully
++ *  - The final cleanup (deferred step 11) does not interrupt any in-flight
++ *    procedures
++ *
++ * If you attempt to address this:
++ *
++ * Legacy flow:
++ *   sess = smf_sess_find_by_psi(...);
++ *   if (sess) { smf_sess_remove(sess); }
++ *   sess = smf_sess_add_by_psi(...);
++ *
++ *  - Do not use smf_sess_find_by_psi() to remove old contexts here.
++ *  - Call only smf_sess_add_by_psi() to add the new session.
++ *  - Since PSI duplicates may occur without an explicit release, you must
++ *    design a separate cleanup mechanism (e.g., periodic purge, release
++ *    tracking, or context deduplication) that safely detects and removes
++ *    stale SM Context entries outside of this path.
++ */
++        /* SMF Deregistration */
++        if (stream)
++            ogs_assert(true ==
++                    ogs_sbi_send_http_status_no_content(stream));
++        else
++            ogs_error("Stream has already been removed");
++
++        SMF_SESS_CLEAR(sess);
++    } else if (state == SMF_UECM_STATE_DEREG_BY_N1N2) {
++        ogs_assert(true == smf_sbi_send_sm_context_status_notify(sess));
++        SMF_SESS_CLEAR(sess);
++    } else if (state == SMF_UECM_STATE_DEREG_BY_AMF_HR) {
++    /*
++     * Network-requested PDU Session Release(DUPLICATED)
++     *
++     * 1.  V: OGS_PFCP_MODIFY_HOME_ROUTED_ROAMING|OGS_PFCP_MODIFY_UL_ONLY|
++     *        OGS_PFCP_MODIFY_DEACTIVATE
++     * 2.  V: OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT,
++     * 3.  V: OpenAPI_request_indication_NW_REQ_PDU_SES_REL
++     * 4.  V: smf_nsmf_pdusession_build_hsmf_update_data
++     * 5.  H: smf_nsmf_handle_update_data_in_hsmf
++     * 6.  H: OpenAPI_request_indication_NW_REQ_PDU_SES_REL
++     * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT
++     * 7.  H: ogs_sbi_send_http_status_no_content
++     * 8.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
++     * 9.  H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_AMF_HR
++     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
++     * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
++     * 11. H*: SMF_SESS_CLEAR(sess)
++     * 12. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT
++     * 13. V: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
++     * 14. V: ogs_sbi_send_http_status_no_content
++     * 15. V: OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
++     *
++     * Network-requested PDU Session Release
++     *
++     * 1.  V: smf_nsmf_handle_release_sm_context
++     * 2.  V: OGS_PFCP_MODIFY_HOME_ROUTED_ROAMING|OGS_PFCP_MODIFY_UL_ONLY|
++     *        OGS_PFCP_MODIFY_DEACTIVATE
++     * 3.  V: OGS_PFCP_DELETE_TRIGGER_AMF_RELEASE_SM_CONTEXT
++     * 4.  V: smf_nsmf_pdusession_build_release_data
++     * 5.  H: smf_nsmf_handle_release_data_in_hsmf
++     * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_RELEASE_SM_CONTEXT
++     * 7.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
++     * 8.  H: ogs_sbi_send_http_status_no_content
++     * 9.  H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_AMF_HR
++     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
++     * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
++     * 11. H*: SMF_SESS_CLEAR(sess)
++     * 12. V: smf_nsmf_handle_release_data_in_hsmf
++     * 13. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_RELEASE_SM_CONTEXT
++     * 14. V: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
++     * 15. V: ogs_sbi_send_http_status_no_content
++     * 16. V: OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
++     */
++        SMF_SESS_CLEAR(sess);
++    } else if (state == SMF_UECM_STATE_DEREG_BY_N1N2_HR) {
++    /*
++     * UE-requested PDU Session Release
++     *
++     * 1.  V: OGS_PFCP_MODIFY_HOME_ROUTED_ROAMING|OGS_PFCP_MODIFY_UL_ONLY|
++     *        OGS_PFCP_MODIFY_DEACTIVATE
++     * 2.  V: OGS_PFCP_DELETE_TRIGGER_UE_REQUESTED
++     * 3.  V: OpenAPI_request_indication_UE_REQ_PDU_SES_REL
++     * 4.  V: smf_nsmf_pdusession_build_hsmf_update_data
++     * 5.  H: smf_nsmf_handle_update_data_in_hsmf
++     * 6.  H: OpenAPI_request_indication_UE_REQ_PDU_SES_REL
++     * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_UE_REQUESTED
++     * 7.  H: ogs_sbi_send_http_status_no_content
++     * 8.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
++     * 9.  H: smf_nsmf_pdusession_build_vsmf_update_data
++     * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_wait_5gc_n1_n2_release);
++     * 11. V: smf_nsmf_handle_update_data_in_vsmf
++     * 12. V: OpenAPI_request_indication_UE_REQ_PDU_SES_REL
++     * 13. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_UE_REQUESTED
++     * 14. V: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
++     * 15. V: ngap_build_pdu_session_resource_release_command_transfer+
++     *        gsm_build_pdu_session_release_command
++     * 16  V: OGS_FSM_TRAN(&sess->sm, smf_gsm_state_wait_5gc_n1_n2_release)
++     * 17. V: ogs_sbi_send_http_status_no_content(stream)
++     * 18. V: case OpenAPI_n2_sm_info_type_PDU_RES_REL_RSP:
++     *        case OGS_NAS_5GS_PDU_SESSION_RELEASE_COMPLETE:
++     * 19. V: ogs_sbi_send_http_status_no_content(n1_n2_released_stream)
++     * 20. V: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
++     * 21. H: case OGS_EVENT_SBI_CLIENT:
++     * 22. H: CASE(OGS_SBI_RESOURCE_NAME_VSMF_PDU_SESSIONS)
++     * 23. H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_N1N2_HR
++     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
++     * 24. H*: smf_sbi_send_status_notify+SMF_SESS_CLEAR(sess)
++     * 25. V: case OGS_EVENT_SBI_SERVER:
++     * 26. V: CASE(OGS_SBI_RESOURCE_NAME_VSMF_PDU_SESSIONS)
++     * 27. V: ogs_sbi_send_http_status_no_content+
++     *        smf_sbi_send_sm_context_status_notify
++     * 28. V: OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
++     */
++        ogs_assert(true == smf_sbi_send_status_notify(sess));
++        SMF_SESS_CLEAR(sess);
++    }
++}
++
+ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
+ {
+     int rv;
+@@ -1085,182 +1271,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
+                 break;
+             }
+ 
+-            if (state == SMF_UECM_STATE_REGISTERED ||
+-                state == SMF_UECM_STATE_REGISTERED_HR)
+-                sess->udm_registered = true;
+-
+-            if (state == SMF_UECM_STATE_REGISTERED) {
+-                if (stream)
+-                    ogs_assert(true ==
+-                            ogs_sbi_send_http_status_no_content(stream));
+-                else
+-                    ogs_error("Stream has already been removed");
+-
+-                smf_metrics_inst_by_slice_add(
+-                        &sess->serving_plmn_id, &sess->s_nssai,
+-                        SMF_METR_CTR_SM_PDUSESSIONCREATIONSUCC, 1);
+-            } else if (state == SMF_UECM_STATE_REGISTERED_HR) {
+-                if (stream)
+-                    smf_sbi_send_pdu_session_created_data(sess, stream);
+-                else
+-                    ogs_error("Stream has already been removed");
+-
+-                smf_metrics_inst_by_slice_add(
+-                        &sess->serving_plmn_id, &sess->s_nssai,
+-                        SMF_METR_CTR_SM_PDUSESSIONCREATIONSUCC, 1);
+-
+-/*
+- * Non-roaming/LBO: start network-triggered PDU Session Modification at step 11
+- * after N1N2 transfer (Establishment Accept) and N2/N4 context sync, ensuring
+- * the session is active on UE, RAN, and SMF before applying QoS updates.
+- *
+- * Home-Routed Roaming: trigger PDU Session Modification at step 13
+- * immediately after H-SMF’s CreateSMContext response and H-UPF N4 setup
+- * to apply QoS updates without waiting for V-SMF or RAN setup.
+- */
+-                smf_qos_flow_binding(sess);
+-
+-            } else if (state == SMF_UECM_STATE_DEREG_BY_AMF) {
+-/*
+- * Handle deregistration states SMF_UECM_STATE_DEREG_BY_AMF and
+- * SMF_UECM_STATE_DEREG_BY_N1N2: context has been removed by AMF or
+- * by NAS (N1/N2) procedures, respectively.
+- *
+- * In 3GPP TS 23.501, two related flows must be coordinated:
+- *  - PDU Session Release: Figure 4.3.4.2-1, steps 11 to 15
+- *  - PDU Session Establishment: Figure 4.3.2.2.1-1, steps 16a to 16c
+- *
+- * Normally, step 11 (SMContextStatusNotify) informs the AMF that the SM
+- * Context has been released, and SMF would then delete the session state.
+- * However, if the AMF triggers a release while a new establishment is still
+- * underway (the PFCP Modification and NAS Registration in steps 16a–16c),
+- * deleting the context too early causes those procedures to fail.
+- *
+- * To avoid this race, we defer step 11 until after steps 12–15 complete:
+- * subscription termination, policy cleanup, and UDM deregistration. This
+- * delay allows both the old (released) context and the new (establishing)
+- * context to coexist in SMF, so that PFCP and NAS messages can still find
+- * the correct context. Only once all cleanup is done do we invoke the
+- * SMContextStatusNotify and remove the session state.
+- *
+- * This ensures:
+- *  - PFCP Modification (step 16a) still locates its context
+- *  - NAS Registration (steps 16b–16c) can finish successfully
+- *  - The final cleanup (deferred step 11) does not interrupt any in-flight
+- *    procedures
+- *
+- * If you attempt to address this:
+- *
+- * Legacy flow:
+- *   sess = smf_sess_find_by_psi(...);
+- *   if (sess) { smf_sess_remove(sess); }
+- *   sess = smf_sess_add_by_psi(...);
+- *
+- *  - Do not use smf_sess_find_by_psi() to remove old contexts here.
+- *  - Call only smf_sess_add_by_psi() to add the new session.
+- *  - Since PSI duplicates may occur without an explicit release, you must
+- *    design a separate cleanup mechanism (e.g., periodic purge, release
+- *    tracking, or context deduplication) that safely detects and removes
+- *    stale SM Context entries outside of this path.
+- */
+-                /* SMF Deregistration */
+-                if (stream)
+-                    ogs_assert(true ==
+-                            ogs_sbi_send_http_status_no_content(stream));
+-                else
+-                    ogs_error("Stream has already been removed");
+-
+-                SMF_SESS_CLEAR(sess);
+-            } else if (state == SMF_UECM_STATE_DEREG_BY_N1N2) {
+-                ogs_assert(true == smf_sbi_send_sm_context_status_notify(sess));
+-                SMF_SESS_CLEAR(sess);
+-            } else if (state == SMF_UECM_STATE_DEREG_BY_AMF_HR) {
+-    /*
+-     * Network-requested PDU Session Release(DUPLICATED)
+-     *
+-     * 1.  V: OGS_PFCP_MODIFY_HOME_ROUTED_ROAMING|OGS_PFCP_MODIFY_UL_ONLY|
+-     *        OGS_PFCP_MODIFY_DEACTIVATE
+-     * 2.  V: OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT,
+-     * 3.  V: OpenAPI_request_indication_NW_REQ_PDU_SES_REL
+-     * 4.  V: smf_nsmf_pdusession_build_hsmf_update_data
+-     * 5.  H: smf_nsmf_handle_update_data_in_hsmf
+-     * 6.  H: OpenAPI_request_indication_NW_REQ_PDU_SES_REL
+-     * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT
+-     * 7.  H: ogs_sbi_send_http_status_no_content
+-     * 8.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
+-     * 9.  H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_AMF_HR
+-     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
+-     * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
+-     * 11. H*: SMF_SESS_CLEAR(sess)
+-     * 12. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT
+-     * 13. V: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
+-     * 14. V: ogs_sbi_send_http_status_no_content
+-     * 15. V: OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
+-     *
+-     * Network-requested PDU Session Release
+-     *
+-     * 1.  V: smf_nsmf_handle_release_sm_context
+-     * 2.  V: OGS_PFCP_MODIFY_HOME_ROUTED_ROAMING|OGS_PFCP_MODIFY_UL_ONLY|
+-     *        OGS_PFCP_MODIFY_DEACTIVATE
+-     * 3.  V: OGS_PFCP_DELETE_TRIGGER_AMF_RELEASE_SM_CONTEXT
+-     * 4.  V: smf_nsmf_pdusession_build_release_data
+-     * 5.  H: smf_nsmf_handle_release_data_in_hsmf
+-     * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_RELEASE_SM_CONTEXT
+-     * 7.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
+-     * 8.  H: ogs_sbi_send_http_status_no_content
+-     * 9.  H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_AMF_HR
+-     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
+-     * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
+-     * 11. H*: SMF_SESS_CLEAR(sess)
+-     * 12. V: smf_nsmf_handle_release_data_in_hsmf
+-     * 13. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_RELEASE_SM_CONTEXT
+-     * 14. V: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
+-     * 15. V: ogs_sbi_send_http_status_no_content
+-     * 16. V: OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
+-     */
+-                SMF_SESS_CLEAR(sess);
+-            } else if (state == SMF_UECM_STATE_DEREG_BY_N1N2_HR) {
+-    /*
+-     * UE-requested PDU Session Release
+-     *
+-     * 1.  V: OGS_PFCP_MODIFY_HOME_ROUTED_ROAMING|OGS_PFCP_MODIFY_UL_ONLY|
+-     *        OGS_PFCP_MODIFY_DEACTIVATE
+-     * 2.  V: OGS_PFCP_DELETE_TRIGGER_UE_REQUESTED
+-     * 3.  V: OpenAPI_request_indication_UE_REQ_PDU_SES_REL
+-     * 4.  V: smf_nsmf_pdusession_build_hsmf_update_data
+-     * 5.  H: smf_nsmf_handle_update_data_in_hsmf
+-     * 6.  H: OpenAPI_request_indication_UE_REQ_PDU_SES_REL
+-     * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_UE_REQUESTED
+-     * 7.  H: ogs_sbi_send_http_status_no_content
+-     * 8.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
+-     * 9.  H: smf_nsmf_pdusession_build_vsmf_update_data
+-     * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_wait_5gc_n1_n2_release);
+-     * 11. V: smf_nsmf_handle_update_data_in_vsmf
+-     * 12. V: OpenAPI_request_indication_UE_REQ_PDU_SES_REL
+-     * 13. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_UE_REQUESTED
+-     * 14. V: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
+-     * 15. V: ngap_build_pdu_session_resource_release_command_transfer+
+-     *        gsm_build_pdu_session_release_command
+-     * 16  V: OGS_FSM_TRAN(&sess->sm, smf_gsm_state_wait_5gc_n1_n2_release)
+-     * 17. V: ogs_sbi_send_http_status_no_content(stream)
+-     * 18. V: case OpenAPI_n2_sm_info_type_PDU_RES_REL_RSP:
+-     *        case OGS_NAS_5GS_PDU_SESSION_RELEASE_COMPLETE:
+-     * 19. V: ogs_sbi_send_http_status_no_content(n1_n2_released_stream)
+-     * 20. V: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
+-     * 21. H: case OGS_EVENT_SBI_CLIENT:
+-     * 22. H: CASE(OGS_SBI_RESOURCE_NAME_VSMF_PDU_SESSIONS)
+-     * 23. H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_N1N2_HR
+-     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
+-     * 24. H*: smf_sbi_send_status_notify+SMF_SESS_CLEAR(sess)
+-     * 25. V: case OGS_EVENT_SBI_SERVER:
+-     * 26. V: CASE(OGS_SBI_RESOURCE_NAME_VSMF_PDU_SESSIONS)
+-     * 27. V: ogs_sbi_send_http_status_no_content+
+-     *        smf_sbi_send_sm_context_status_notify
+-     * 28. V: OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
+-     */
+-                ogs_assert(true == smf_sbi_send_status_notify(sess));
+-                SMF_SESS_CLEAR(sess);
+-            }
++            uecm_done(sess, stream, state);
+ 
+             break;
+ 
+@@ -1451,6 +1462,22 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
+         ogs_fsm_dispatch(&sess->sm, e);
+         break;
+ 
++    case SMF_EVT_UECM_SKIPPED:
++        /* PANIC (notes/adr/0010): as if the UDM had answered */
++        sess = smf_sess_find_by_id(e->sess_id);
++        if (!sess) {
++            ogs_error("Session has already been removed");
++            break;
++        }
++
++        stream = NULL;
++        if (e->h.sbi.data)
++            stream = ogs_sbi_stream_find_by_id(
++                    OGS_POINTER_TO_UINT(e->h.sbi.data));
++
++        uecm_done(sess, stream, e->h.sbi.state);
++        break;
++
+     default:
+         ogs_error("No handler for event %s", smf_event_get_name(e));
+         break;
