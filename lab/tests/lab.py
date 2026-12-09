@@ -34,6 +34,13 @@ VARIANTS = {
 }
 
 
+# BOX_NO_UDM_REGISTRATION=1 runs the product's arms with box.no_udm_registration (notes/adr/0010): the AMF+SMF box
+# neither registers with the UDM nor subscribes to its data changes.
+if os.environ.get('BOX_NO_UDM_REGISTRATION') == '1':
+    for _arm in ('box', 'box-t3512'):
+        VARIANTS[_arm]['BRACO'] += '-no-udm-registration'
+
+
 def has_nrf(arm):
     return NO_NRF not in VARIANTS[arm].get('VARIANTE_EXTRA', '').split(':')
 

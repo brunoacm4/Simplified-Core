@@ -19,7 +19,10 @@
 #   <build>/configs/           the generated test configs
 # The source copy and the builds are deleted at the end, unless KEEP_BUILD=1.
 #
-# Use: [BUILDS="default box"] [KEEP_BUILD=1] l1.sh <out>
+# BOX_NO_UDM_REGISTRATION=1 runs the box build's suites with box.no_udm_registration (notes/adr/0010; the fork's
+# configs/box-test-config.py).
+#
+# Use: [BUILDS="default box"] [KEEP_BUILD=1] [BOX_NO_UDM_REGISTRATION=1] l1.sh <out>
 set -u
 cd "$(dirname "$0")/../.."
 OUT=$(realpath -m "$1"); mkdir -p "$OUT"
@@ -38,7 +41,8 @@ docker run -d --name "$MONGO" mongo:8.0 >/dev/null
 sleep 5
 
 timeout 3600 docker run --rm --network "container:$MONGO" --cap-add NET_ADMIN --device /dev/net/tun \
-    -e BUILDS="$BUILDS" -e OWNER="$(id -u):$(id -g)" -v "$OUT:/out" -w /out/src "$IMAGEM" bash -c '
+    -e BUILDS="$BUILDS" -e OWNER="$(id -u):$(id -g)" -e BOX_NO_UDM_REGISTRATION="${BOX_NO_UDM_REGISTRATION:-}" \
+    -v "$OUT:/out" -w /out/src "$IMAGEM" bash -c '
     ip tuntap add name ogstun mode tun
     ip addr add 10.45.0.1/16 dev ogstun
     ip addr add 2001:db8:cafe::1/48 dev ogstun

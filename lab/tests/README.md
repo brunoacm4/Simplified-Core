@@ -96,6 +96,43 @@ Since 2026-12-05 the product, so `box` and `box-t3512`, also has the second box,
 patch 0022, `notes/adr/0009`): `pause-udm` pauses the whole second box. Since 2026-12-07 L1 starts it too, in the
 suites with no NRF.
 
+Since 2026-12-07 the first box can also stop registering with the UDM and subscribing to its data changes
+(`box.no_udm_registration`, off by default; `notes/adr/0010`). The tests run without it unless asked:
+- L1: `BUILDS=box BOX_NO_UDM_REGISTRATION=1 bash tests/scenarios/l1.sh tests/out/<dir>`; the fork's
+  `configs/box-test-config.py` then adds the key to the box build's configs;
+- L2 and L3: `BOX_NO_UDM_REGISTRATION=1 python3 -m pytest tests -m ...`; `box` and `box-t3512` then run with
+  `BRACO` `t2-sem-nrf-no-udm-registration` and `t3512-60s-t2-sem-nrf-no-udm-registration` (`tests/lab.py`, configs in
+  `variantes/subscriber-security/config/open5gs/`).
+
+### Results, 2026-12-07 and 2026-12-08: the ADR 0010 key
+
+Fork `v2.8.0-23-g313392876` plus the uncommitted ADR 0010 change (patch 0024), which changed during the runs
+(`notes/adr/0010`, Consequences). Image `core-simplified/open5gs:box` built from the final tree.
+
+Key off, as the tests run by default: L1 47/47 on every tree (`out/2026-12-07-214613`, `-220859`, `-232421`, and
+`-234952` on the final tree); on the final tree, fast L2/L3 22/22 (`out/2026-12-08-004630`) and slow L2/L3 88/88
+(`out/2026-12-08-023715`, 1 h 40 min).
+
+Key on, L1 box build only, through `scenarios/l1.sh` (`out/l1-no-udm-registration`, `-2`, `-3`, `-4`), so each run
+was checked by hand against the known signatures. Runs 1 to 3 ran before the final tree, which skipped the AUSF
+removal; runs 2 and 3 logged the AUSF's "hash unset skipped" in the registration suite (`notes/adr/0010`,
+Consequences).
+
+- Runs 1 and 3: the three known failures only. Run 1's registration suite left 5 NF processes for `l1.sh` to kill
+  (0 with the key off).
+- Run 2: also `Line 2178: expected <14>, but saw <4>` in `dereg-test`, a timing assumption of the test that also
+  fails with the key off when the deregistration ends first (`notes/adr/0010`, Consequences); how L1 with the key on
+  should treat it is open (Bruno).
+- Run 4, the final tree: the registration suite timed out (30 s) in `dereg-test`, on a new authentication that
+  overtakes the AUSF removal of the previous one (`notes/adr/0011`, Proposed), and `guti-test` failed at
+  `Line 1786: expected <14>, but saw <41>`, in the same test as item 27's `Line 1822` (`test_issues4174_func`).
+  `transfer` and `transfer-error` failed with their known signatures.
+
+L2 and L3 with the key on: registration 16/16 on the first tree (`out/2026-12-07-215927`); on the final tree, fast
+L2/L3 22/22 (`out/2026-12-08-005142`) and slow L2/L3 88/88 (`out/2026-12-08-005712`, 1 h 40 min). The box logged
+"UDM registrations and SDM subscriptions: off" in every run of `box` and `box-t3512` (8 in the slow tests, the story
+included), so NGAP and PFCP stayed as the tests require with the key on.
+
 ### Results, 2026-12-05 to 2026-12-07: `box` with both boxes
 
 Fork working tree of 2026-12-05, then commit `v2.8.0-22-g63d65a47a` (patch 0022) for L0 and the story. L0 13/13.
