@@ -104,6 +104,25 @@ Since 2026-12-07 the first box can also stop registering with the UDM and subscr
   `BRACO` `t2-sem-nrf-no-udm-registration` and `t3512-60s-t2-sem-nrf-no-udm-registration` (`tests/lab.py`, configs in
   `variantes/subscriber-security/config/open5gs/`).
 
+### Results, 2026-12-10 to 2026-12-17: the ADR 0011 fix
+
+Fork `v2.8.0-24-g2447baf17` plus the uncommitted ADR 0011 change (patch 0025); image `core-simplified/open5gs:box`
+built from that tree. After the fork commit (`v2.8.0-25-g6115133a4`), the image rebuilt from it: L0 13/13.
+
+The change touches the AUSF and the AMF with the key off and on, so the whole regression ran again:
+- Key off, as the tests run by default: L1 47/47 (`out/2026-12-10-113711`), fast L2/L3 22/22
+  (`out/2026-12-10-115351`), slow L2/L3 88/88 (`out/2026-12-17-134831`, 1 h 40 min). Three earlier slow runs
+  (`out/2026-12-10-134404`, `-144830`, `out/2026-12-16-151420`) were cut short when the session that started them
+  ended; the fourth ran detached (`setsid nohup`).
+- Key on: L1 box build through `scenarios/l1.sh` (`out/l1-no-udm-registration-5`), with no timeout and `dereg-test`
+  passing. The registration suite failed only on item 27's `Line 1822` in `guti-test`, and `transfer` and
+  `transfer-error` with their known signatures. Those two left 10 and 9 NF processes for `l1.sh` to kill, as in runs
+  1, 3 and 4. Fast L2/L3 22/22 (`out/2026-12-10-115908`), slow L2/L3 88/88 (`out/2026-12-10-120412`, 1 h 40 min).
+  The box logged "UDM registrations and SDM subscriptions: off" in every run of `box` and `box-t3512` (8 in the slow
+  tests, 2 in the fast ones).
+- "hash unset skipped", which now marks a race that was handled, appeared in none of these runs: the race did not
+  happen by itself. The fix was checked with forced timing instead (`notes/adr/0011`, Consequences).
+
 ### Results, 2026-12-07 and 2026-12-08: the ADR 0010 key
 
 Fork `v2.8.0-23-g313392876` plus the uncommitted ADR 0010 change (patch 0024), which changed during the runs
@@ -125,9 +144,9 @@ Consequences).
   fails with the key off when the deregistration ends first (`notes/adr/0010`, Consequences); how L1 with the key on
   should treat it is open (Bruno).
 - Run 4, the final tree: the registration suite timed out (30 s) in `dereg-test`, on a new authentication that
-  overtakes the AUSF removal of the previous one (`notes/adr/0011`, Proposed), and `guti-test` failed at
-  `Line 1786: expected <14>, but saw <41>`, in the same test as item 27's `Line 1822` (`test_issues4174_func`).
-  `transfer` and `transfer-error` failed with their known signatures.
+  overtakes the AUSF removal of the previous one (`notes/adr/0011`; fixed by patch 0025, see above), and
+  `guti-test` failed at `Line 1786: expected <14>, but saw <41>`, in the same test as item 27's `Line 1822`
+  (`test_issues4174_func`). `transfer` and `transfer-error` failed with their known signatures.
 
 L2 and L3 with the key on: registration 16/16 on the first tree (`out/2026-12-07-215927`); on the final tree, fast
 L2/L3 22/22 (`out/2026-12-08-005142`) and slow L2/L3 88/88 (`out/2026-12-08-005712`, 1 h 40 min). The box logged

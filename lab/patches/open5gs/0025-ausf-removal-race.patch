@@ -1,0 +1,116 @@
+AUSF, AMF: a new authentication that overtakes a removal gets its own context, and a late removal answer is ignored
+
+ADR 0011, option A (decided by Bruno, 2026-12-09). A deregistration asks the AUSF to remove the authentication result;
+the AUSF keeps the context while it asks the UDM to remove the authentication event, and frees it on the UDM's answer.
+A new authentication of the same SUCI or SUPI that arrived in between found that context, ran in it, and lost it: the
+AMF gave up 10 s later. With box.no_udm_registration (patch 0024) the removal is the deregistration's first request, so
+L1's dereg-test hit it once; upstream has the same race whenever its longer chain reaches the AUSF just before a new
+authentication.
+
+- AUSF: ausf_ue_t.removing, set when the AUSF accepts a removal (ausf_nausf_auth_handle_authenticate_delete); a new
+  authentication that finds a marked context gets a new one (ausf_ue_add). When the old context is freed, upstream's
+  hash guard keeps the newer entries and logs "hash unset skipped" (lib/core/ogs-hash.c), which now marks a race that
+  was handled.
+- AMF: in gmm_state_registered, the AUSF's DELETE answer of a deregistration by the UE, or of one with no state, is
+  ignored before the confirmation is cleared. Those deregistrations run their chain only in gmm_state_de_registered,
+  so such an answer belongs to a deregistration that a new registration overtook; going on cleared the new
+  registration's confirmation, deleted its AM policy, and aborted on the PCF's answer. Upstream ignores the SDM
+  subscription's DELETE answer in that state the same way (#4209). Deregistrations by the network, whose chain runs in
+  gmm_state_registered, are unchanged.
+
+Verified with forced timing (notes/adr/0011; scratch copy of the box build with the key on, dereg-test alone, timers
+in the AUSF part, none of it in the fork): removal 100 ms late, AUSF fix only 3/3 aborted on the AMF case, both fixes
+10/10 passed; removal 30 ms and new authentication 150 ms late, AMF fix only 5/5 hung, both fixes 10/10 passed.
+Without forced timing the race is rare: the whole registration suite opened the window once in 60 runs.
+
+Tested (lab/tests/README.md, 2026-12-10 to 2026-12-17), fork tree v2.8.0-24-g2447baf17 plus this change: key off, as
+by default, L1 47/47 and L2/L3 110/110 (22 fast, 88 slow, the story included). Key on: L2/L3 110/110; L1's box build,
+through lab/tests/scenarios/l1.sh, ended with the known transfer and transfer-error signatures and item 27's
+Line 1822 in guti-test, with no timeout, and dereg-test passed. "hash unset skipped" was not logged in any of these
+runs: the race did not happen by itself.
+
+Commit 6115133a4 on the fork's panic/v2.8.0 branch.
+
+diff --git a/src/amf/gmm-sm.c b/src/amf/gmm-sm.c
+index a3647f442..b86f1e4eb 100644
+--- a/src/amf/gmm-sm.c
++++ b/src/amf/gmm-sm.c
+@@ -1200,6 +1200,26 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
+                      * 10.Deregistration accept
+                      * 11.Signalling Connecion Release
+                      */
++                    /*
++                     * PANIC (notes/adr/0011): a deregistration by the UE, or
++                     * one with no state, runs its chain in
++                     * gmm_state_de_registered (gmm_handle_deregistration_request
++                     * is always followed by that state, and nsmf-handler.c
++                     * starts the chain only there), so this answer belongs to
++                     * a deregistration that a new registration overtook.
++                     * Ignored, as the SDM subscription's DELETE answer is here
++                     * (#4209): going on would clear the new registration's
++                     * confirmation and delete its AM policy, whose answer then
++                     * aborts in this state. With no_udm_registration the
++                     * removal at the AUSF is the chain's first request, so its
++                     * answer can arrive after the new registration.
++                     */
++                    if (state == AMF_RELEASE_SM_CONTEXT_NO_STATE ||
++                        state == AMF_UE_INITIATED_DE_REGISTERED) {
++                        ogs_error("[%s] Ignore SBI message", amf_ue->suci);
++                        break;
++                    }
++
+                     CLEAR_5G_AKA_CONFIRMATION(amf_ue);
+ 
+                     if (state == AMF_RELEASE_SM_CONTEXT_NO_STATE ||
+diff --git a/src/ausf/ausf-sm.c b/src/ausf/ausf-sm.c
+index 3c80c26e6..1f3d0c7f9 100644
+--- a/src/ausf/ausf-sm.c
++++ b/src/ausf/ausf-sm.c
+@@ -142,7 +142,13 @@ void ausf_state_operational(ogs_fsm_t *s, ausf_event_t *e)
+                     strlen(message.AuthenticationInfo->supi_or_suci)) {
+                     ausf_ue = ausf_ue_find_by_suci_or_supi(
+                             message.AuthenticationInfo->supi_or_suci);
+-                    if (!ausf_ue) {
++                    /*
++                     * PANIC (notes/adr/0011): a context whose removal is in
++                     * flight is freed by the UDM's answer to it, so a new
++                     * authentication gets its own; the hash tables keep the
++                     * newer one (ogs_hash_unset_if_owner).
++                     */
++                    if (!ausf_ue || ausf_ue->removing) {
+                         ausf_ue = ausf_ue_add(
+                                 message.AuthenticationInfo->supi_or_suci);
+                     }
+diff --git a/src/ausf/context.h b/src/ausf/context.h
+index 0a177370e..04afca6be 100644
+--- a/src/ausf/context.h
++++ b/src/ausf/context.h
+@@ -74,6 +74,14 @@ struct ausf_ue_s {
+     } auth_event;
+     OpenAPI_auth_result_e auth_result;
+ 
++    /*
++     * PANIC (notes/adr/0011): set when the AUSF accepts the removal of the
++     * authentication result. A new authentication of the same SUCI or SUPI
++     * then gets a new context, instead of this one, which the UDM's answer to
++     * the removal frees.
++     */
++    bool removing;
++
+     uint8_t rand[OGS_RAND_LEN];
+     uint8_t xres_star[OGS_MAX_RES_LEN];
+     uint8_t hxres_star[OGS_MAX_RES_LEN];
+diff --git a/src/ausf/nausf-handler.c b/src/ausf/nausf-handler.c
+index 12b103c58..e39a63613 100644
+--- a/src/ausf/nausf-handler.c
++++ b/src/ausf/nausf-handler.c
+@@ -126,6 +126,9 @@ bool ausf_nausf_auth_handle_authenticate_delete(ausf_ue_t *ausf_ue,
+     ogs_assert(stream);
+     ogs_assert(recvmsg);
+ 
++    /* PANIC (notes/adr/0011): no new authentication runs in this context */
++    ausf_ue->removing = true;
++
+     r = ausf_sbi_discover_and_send(
+             OpenAPI_service_name_nudm_ueau, NULL,
+             ausf_nudm_ueau_build_auth_removal_ind,
